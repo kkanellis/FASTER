@@ -2917,6 +2917,7 @@ Status FasterKv<K, V, D, H, OH>::RecoverFromPage(Address from_address, Address t
 
   std::atomic<bool> ready;
 
+  uint32_t num_records = 0;
   assert(from_address.page() == to_address.page());
   for(Address address = from_address; address < to_address;) {
     record_t* record = reinterpret_cast<record_t*>(hlog.Get(address));
@@ -2924,6 +2925,8 @@ Status FasterKv<K, V, D, H, OH>::RecoverFromPage(Address from_address, Address t
       address += sizeof(record->header);
       continue;
     }
+    ++num_records;
+
     if(record->header.invalid) {
       address += record->size();
       continue;
@@ -2961,6 +2964,8 @@ Status FasterKv<K, V, D, H, OH>::RecoverFromPage(Address from_address, Address t
 
     address += record->size();
   }
+  log_debug("Recovery from page: %u, # records: %u", from_address.page(), num_records);
+  hlog.PageSize(from_address.page()) = num_records;
 
   return Status::Ok;
 }
@@ -3717,14 +3722,14 @@ inline std::ostream& operator << (std::ostream& out, const FixedPageAddress addr
 /// scanning the entire log from head to tail.
 template <class K, class V, class D, class H, class OH>
 inline bool FasterKv<K, V, D, H, OH>::CompactWithLookup(uint64_t until_address, bool shift_begin_address, int n_threads,
-                                                  bool to_other_store, bool checkpoint) {
+                                                        bool to_other_store, bool checkpoint) {
   Guid token;
   return InternalCompactWithLookup(until_address, shift_begin_address, n_threads, to_other_store, checkpoint, token);
 }
 
 template <class K, class V, class D, class H, class OH>
 bool FasterKv<K, V, D, H, OH>::InternalCompactWithLookup(uint64_t until_address, bool shift_begin_address, int n_threads,
-                                                        bool to_other_store, bool checkpoint, Guid& checkpoint_token) {
+                                                         const bool to_other_store, bool checkpoint, Guid& checkpoint_token) {
   if (hlog.begin_address.load() > until_address) {
     throw std::invalid_argument {"Invalid until address; should be larger than hlog.begin_address"};
   }

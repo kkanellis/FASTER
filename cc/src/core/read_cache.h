@@ -413,8 +413,6 @@ inline Status ReadCache<K, V, D, H>::TryInsert(ExecutionContext& exec_context, C
     is_cold_log_record, false, false, hlog_address.control()
   };
   new(new_record) record_t{ record_info.ToRecordInfo() };
-  // Increase record count in the page
-  read_cache_.PageSize(new_address.page())++;
 
   // Try to update hash index
   index_status = hash_index_->TryUpdateEntry(exec_context, pending_context, new_address, true);

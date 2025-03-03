@@ -933,6 +933,7 @@ inline Address PersistentMemoryMalloc<D>::Allocate(uint32_t num_slots, uint32_t&
     return Address::kInvalidAddress;
   } else {
     assert(Page(page_offset.page()));
+    PageSize(page_offset.page())++; // Increase record count in the page
     return static_cast<Address>(page_offset);
   }
 }

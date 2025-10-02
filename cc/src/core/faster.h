@@ -337,7 +337,11 @@ class FasterKv {
       AsyncIOContext& io_context);
 
   inline bool InternalCompactWithLookup(uint64_t until_address, bool shift_begin_address,
-                                  int n_threads, bool to_other_store, bool checkpoint, Guid& token);
+                                        int n_threads, bool to_other_store, bool checkpoint, Guid& token);
+
+  inline bool CheckpointAfterCompaction(Guid& checkpoint_token, CompactionCheckpointContext& cc_context,
+                                        const bool to_other_store);
+  inline bool ShiftBeginAddressAfterCompaction(Address until_address, const bool to_other_store);
 
   bool InternalCheckpoint(InternalIndexPersistenceCallback index_persistence_callback,
                   InternalHybridLogPersistenceCallback hybrid_log_persistence_callback,
@@ -347,7 +351,6 @@ class FasterKv {
                                  GcState::internal_complete_callback_t complete_callback,
                                  IAsyncContext* callback_context, bool after_compaction = false);
 
-  template<class F>
   inline void InternalCompact(int thread_id, uint32_t max_records);
 
   template<class C>
@@ -3730,7 +3733,9 @@ inline bool FasterKv<K, V, D, H, OH>::CompactWithLookup(uint64_t until_address, 
 template <class K, class V, class D, class H, class OH>
 bool FasterKv<K, V, D, H, OH>::InternalCompactWithLookup(uint64_t until_address, bool shift_begin_address, int n_threads,
                                                          const bool to_other_store, bool checkpoint, Guid& checkpoint_token) {
-  if (hlog.begin_address.load() > until_address) {
+  // TODO: Throw error if auto-compaction is used.
+
+  if (hlog.begin_address.load() >= until_address) {
     throw std::invalid_argument {"Invalid until address; should be larger than hlog.begin_address"};
   }
   if (until_address > hlog.safe_read_only_address.control()) {
@@ -3747,17 +3752,17 @@ bool FasterKv<K, V, D, H, OH>::InternalCompactWithLookup(uint64_t until_address,
     next_hlog_begin_address_.store(until_address);
   }
 
-  std::deque<std::thread> threads;
-
-  ConcurrentLogPageIterator<faster_t> iter(&hlog, &disk, &epoch_, hlog.begin_address.load(), Address(until_address));
+  ConcurrentLogPageIterator<faster_t> iter(hlog, disk, epoch_);
+  iter.Initialize(hlog.begin_address.load(), Address(until_address));
   compaction_context_.Initialize(&iter, n_threads-1, to_other_store);
 
   // Spawn the threads first
+  std::deque<std::thread> threads;
   for (int idx = 0; idx < n_threads-1; ++idx) {
     threads.emplace_back(
-      &FasterKv<K, V, D, H, OH>::InternalCompact<faster_t>, this, idx, std::numeric_limits<uint32_t>::max());
+      &FasterKv<K, V, D, H, OH>::InternalCompact, this, idx, std::numeric_limits<uint32_t>::max());
   }
-  InternalCompact<faster_t>(-1, std::numeric_limits<uint32_t>::max()); // participate in the compaction
+  InternalCompact(-1, std::numeric_limits<uint32_t>::max()); // participate in the compaction
 
   // Wait for threads
   // NOTE: since we have an active session, we *must* periodically refresh
@@ -3780,94 +3785,12 @@ bool FasterKv<K, V, D, H, OH>::InternalCompactWithLookup(uint64_t until_address,
   }
   assert(remaining == 0 && compaction_context_.active_threads.load() == 0);
 
-
   if (checkpoint) {
-    // index checkpoint
     CompactionCheckpointContext cc_context;
-
-    auto index_persist_callback = [](void* ctxt, Status status) {
-      auto* context = static_cast<CompactionCheckpointContext*>(ctxt);
-
-      // callback should not have been called before (i.e., called only once!)
-      Status expected = Status::Corruption;
-      if (!context->index_persisted_status.compare_exchange_strong(expected, status)) {
-        log_warn("Unexpected index persist status: expected = %s, actual = %s",
-                 StatusStr(Status::Corruption), StatusStr(expected));
-        assert(false);
-        context->index_persisted_status.store(status);
-      }
-      // assert index checkpoint was successful
-      assert(status == Status::Ok);
-      if (status != Status::Ok) {
-        log_warn("Checkpoint: Index persist process finished with non-ok status -> %s",
-                 StatusStr(status));
-      }
-    };
-
-    auto hlog_persist_callback = [](void* ctxt, Status status, uint64_t persistent_serial_number) {
-      auto* context = static_cast<CompactionCheckpointContext*>(ctxt);
-
-      bool expected = false;
-      if (!context->hlog_threads_persisted[Thread::id()].compare_exchange_strong(expected, true)) {
-        log_warn("Expected checkpoint thread-specific entry to *not* have been set! "
-                  "Was callback called *twice* for the same thread?");
-        assert(false);
-      }
-      context->hlog_num_threads_persisted++;
-
-      // Update global checkpoint status, if error or first thread to finish
-      bool success;
-      do {
-        success = true;
-        Status global_status = context->hlog_persisted_status.load();
-        if (global_status == Status::Corruption || status != Status::Ok) {
-          success = context->hlog_persisted_status.compare_exchange_strong(global_status, status);
-        }
-      } while (!success);
-    };
-
-    // Init checkpointing
-    if (!to_other_store) {
-      Refresh();
-    } else {
-      other_store_->Refresh();
-    }
-    bool success;
-    do {
-      if (!to_other_store) {
-        success = InternalCheckpoint(index_persist_callback, hlog_persist_callback,
-                                    checkpoint_token, static_cast<void*>(&cc_context));
-      } else {
-        success = other_store_->InternalCheckpoint(index_persist_callback, hlog_persist_callback,
-                                                  checkpoint_token, static_cast<void*>(&cc_context));
-      }
-      if (!success) {
-        Refresh();
-        if (to_other_store) other_store_->Refresh();
-        std::this_thread::yield();
-      }
-    } while (!success);
-
-    // wait until checkpoint has finished
-    // NOTE: sessions cannot be started/stopped during checkpointing
-    size_t num_threads_active = num_active_sessions_.load();
-    while (cc_context.hlog_num_threads_persisted.load() < num_threads_active) {
-      CompletePending(false);
-      if (to_other_store) {
-        other_store_->CompletePending(false);
-      }
-      std::this_thread::yield();
-    }
-
-    auto index_persisted_status = cc_context.index_persisted_status.load();
-    auto hlog_persisted_status = cc_context.hlog_persisted_status.load();
-    assert(index_persisted_status != Status::Corruption && hlog_persisted_status != Status::Corruption);
-    if (index_persisted_status != Status::Ok || hlog_persisted_status != Status::Ok) {
-      log_warn("Checkpoint failed [index_persisted_status: %s, hlog_persisted_status=%s]",
-                StatusStr(index_persisted_status), StatusStr(hlog_persisted_status));
+    if (!CheckpointAfterCompaction(checkpoint_token, cc_context, to_other_store)) {
+      log_warn("CheckpointAfterCompaction failed!");
       return false;
     }
-
     if (!to_other_store && shift_begin_address) {
       // Wait until all threads move to REST phase
       // This ensures that the imminent log truncation operation will be successful
@@ -3879,58 +3802,162 @@ bool FasterKv<K, V, D, H, OH>::InternalCompactWithLookup(uint64_t until_address,
       };
       epoch_.BumpCurrentEpoch(callback, &cc_context);
 
+      log_info("Waiting for all threads to move to REST phase...");
       do {
         Refresh();
         std::this_thread::yield();
       } while(!cc_context.ready_for_truncation.load());
+      log_info("All threads moved to REST phase; ready for log truncation");
+    }
+  }
+  if (shift_begin_address) {
+    if (!ShiftBeginAddressAfterCompaction(Address{until_address}, to_other_store)) {
+      log_warn("ShiftBeginAddressAfterCompaction failed!");
+      return false;
     }
   }
 
-  if (shift_begin_address) {
-    // Truncate log & update hash index
-    CompactionShiftBeginAddressContext context;
+  return true;
+}
 
-    auto truncate_callback = [](IAsyncContext* ctxt, uint64_t offset) {
-      auto* context = reinterpret_cast<CompactionShiftBeginAddressContext*>(ctxt);
-      bool expected = false;
-      if (!context->log_truncated.compare_exchange_strong(expected, true)) {
-        log_warn("Unexpected log_truncated value! [expected: FALSE, actual: %s]",
-                  expected ? "TRUE" : "FALSE");
-      }
-    };
-    auto complete_callback = [](IAsyncContext* ctxt) {
-      auto* context = reinterpret_cast<CompactionShiftBeginAddressContext*>(ctxt);
-      bool expected = false;
-      if (!context->gc_completed.compare_exchange_strong(expected, true)) {
-        log_warn("Unexpected gc_completed value! [expected: FALSE, actual: %s]",
-                  expected ? "TRUE" : "FALSE");
-      }
-    };
+template <class K, class V, class D, class H, class OH>
+inline bool FasterKv<K, V, D, H, OH>::CheckpointAfterCompaction(Guid& checkpoint_token, CompactionCheckpointContext& cc_context,
+                                                                const bool to_other_store) {
+  auto index_persist_callback = [](void* ctxt, Status status) {
+    auto* context = static_cast<CompactionCheckpointContext*>(ctxt);
 
-    // try shift begin address
+    // callback should not have been called before (i.e., called only once!)
+    Status expected = Status::Corruption;
+    if (!context->index_persisted_status.compare_exchange_strong(expected, status)) {
+      log_warn("Unexpected index persist status: expected = %s, actual = %s",
+                StatusStr(Status::Corruption), StatusStr(expected));
+      assert(false);
+      context->index_persisted_status.store(status);
+    }
+    // assert index checkpoint was successful
+    assert(status == Status::Ok);
+    if (status != Status::Ok) {
+      log_warn("Checkpoint: Index persist process finished with non-ok status -> %s",
+                StatusStr(status));
+    }
+  };
+
+  auto hlog_persist_callback = [](void* ctxt, Status status, uint64_t persistent_serial_number) {
+    auto* context = static_cast<CompactionCheckpointContext*>(ctxt);
+
+    bool expected = false;
+    if (!context->hlog_threads_persisted[Thread::id()].compare_exchange_strong(expected, true)) {
+      log_warn("Expected checkpoint thread-specific entry to *not* have been set! "
+                "Was callback called *twice* for the same thread?");
+      assert(false);
+    }
+    context->hlog_num_threads_persisted++;
+
+    // Update global checkpoint status, if error or first thread to finish
     bool success;
     do {
-      success = InternalShiftBeginAddress(Address(until_address), truncate_callback,
-                                          complete_callback, static_cast<IAsyncContext*>(&context), true);
-      if (!success) {
-        Refresh();
-        if (to_other_store) other_store_->Refresh();
-        std::this_thread::yield();
+      success = true;
+      Status global_status = context->hlog_persisted_status.load();
+      if (global_status == Status::Corruption || status != Status::Ok) {
+        success = context->hlog_persisted_status.compare_exchange_strong(global_status, status);
       }
-    } while(!success);
+    } while (!success);
+  };
 
-    // block until truncation & hash index update finishes
-    while (!context.log_truncated.load() || !context.gc_completed.load()) {
-      CompletePending(false);
-      if (to_other_store) {
-        other_store_->CompletePending(false);
-      }
-      // Participate in GCing the hash index
-      if(thread_ctx().phase != Phase::REST) {
-        HeavyEnter();
-      }
+  // Init checkpointing
+  if (!to_other_store) {
+    Refresh();
+  } else {
+    other_store_->Refresh();
+  }
+  bool success;
+  do {
+    if (!to_other_store) {
+      success = InternalCheckpoint(index_persist_callback, hlog_persist_callback,
+                                   checkpoint_token, static_cast<void*>(&cc_context));
+    } else {
+      success = other_store_->InternalCheckpoint(index_persist_callback, hlog_persist_callback,
+                                                 checkpoint_token, static_cast<void*>(&cc_context));
+    }
+    if (!success) {
+      Refresh();
+      if (to_other_store) other_store_->Refresh();
       std::this_thread::yield();
     }
+  } while (!success);
+
+  // wait until checkpoint has finished
+  // NOTE: sessions cannot be started/stopped during checkpointing
+  while (cc_context.hlog_num_threads_persisted.load() < num_active_sessions_.load()) {
+    CompletePending(false);
+    if (to_other_store) {
+      other_store_->CompletePending(false);
+    }
+    std::this_thread::yield();
+  }
+
+  auto index_persisted_status = cc_context.index_persisted_status.load();
+  auto hlog_persisted_status = cc_context.hlog_persisted_status.load();
+  assert(index_persisted_status != Status::Corruption && hlog_persisted_status != Status::Corruption);
+  if (index_persisted_status != Status::Ok || hlog_persisted_status != Status::Ok) {
+    log_warn("Checkpoint failed [index_persisted_status: %s, hlog_persisted_status=%s]",
+              StatusStr(index_persisted_status), StatusStr(hlog_persisted_status));
+    return false;
+  }
+
+  log_info("Checkpoint successful [index_persisted_status: %s, hlog_persisted_status=%s]",
+            StatusStr(index_persisted_status), StatusStr(hlog_persisted_status));
+  return true;
+}
+
+template <class K, class V, class D, class H, class OH>
+inline bool FasterKv<K, V, D, H, OH>::ShiftBeginAddressAfterCompaction(Address until_address, const bool to_other_store) {
+  // Truncate log & update hash index
+  CompactionShiftBeginAddressContext context;
+
+  auto truncate_callback = [](IAsyncContext* ctxt, uint64_t offset) {
+    auto* context = reinterpret_cast<CompactionShiftBeginAddressContext*>(ctxt);
+    bool expected = false;
+    if (!context->log_truncated.compare_exchange_strong(expected, true)) {
+      log_warn("Unexpected log_truncated value! [expected: FALSE, actual: %s]",
+                expected ? "TRUE" : "FALSE");
+    }
+  };
+  auto complete_callback = [](IAsyncContext* ctxt) {
+    auto* context = reinterpret_cast<CompactionShiftBeginAddressContext*>(ctxt);
+    bool expected = false;
+    if (!context->gc_completed.compare_exchange_strong(expected, true)) {
+      log_warn("Unexpected gc_completed value! [expected: FALSE, actual: %s]",
+                expected ? "TRUE" : "FALSE");
+    }
+  };
+
+  // try shift begin address
+  bool success;
+  while (true) {
+    success = InternalShiftBeginAddress(until_address, truncate_callback, complete_callback,
+                                        static_cast<IAsyncContext*>(&context), true);
+    if (success) {
+      break;
+    }
+    log_debug("ShiftBeginAddressAfterCompaction: failed to shift begin address; retrying...");
+
+    Refresh();
+    if (to_other_store) other_store_->Refresh();
+    std::this_thread::yield();
+  }
+
+  // block until truncation & hash index update finishes
+  while (!context.log_truncated.load() || !context.gc_completed.load()) {
+    CompletePending(false);
+    if (to_other_store) {
+      other_store_->CompletePending(false);
+    }
+    // Participate in GCing the hash index
+    if(thread_ctx().phase != Phase::REST) {
+      HeavyEnter();
+    }
+    std::this_thread::yield();
   }
 
   return true;
@@ -3938,7 +3965,6 @@ bool FasterKv<K, V, D, H, OH>::InternalCompactWithLookup(uint64_t until_address,
 
 
 template <class K, class V, class D, class H, class OH>
-template <class F>
 inline void FasterKv<K, V, D, H, OH>::InternalCompact(int thread_id, uint32_t max_records) {
   static constexpr uint32_t kRefreshInterval = 64;
   static constexpr uint32_t kCompletePendingInterval = 512;
@@ -4406,7 +4432,7 @@ inline void FasterKv<K, V, D, H, OH>::CompactRecords() {
     // Help make the compaction faster by participating in this compaction
     //log_debug("Max hlog size reached -> participating in compaction...");
     if (compaction_context_.pages_available.load()) {
-      InternalCompact<faster_t>(-1, std::numeric_limits<uint32_t>::max());
+      InternalCompact(-1, std::numeric_limits<uint32_t>::max());
     }
     //log_debug("Stopped participating in compaction!");
   } else {

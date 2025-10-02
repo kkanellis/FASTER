@@ -21,6 +21,7 @@
 #include <chrono>
 #endif
 
+#include "common/background_thread.h"
 #include "common/log.h"
 #include "device/file_system_disk.h"
 #include "index/cold_index.h"
@@ -164,8 +165,8 @@ class FasterKv {
     , auto_compaction_scheduled_{ false }
     , max_hlog_size_{ 0 }
     , agents_config_{ agents_config }
-    , memory_agent_{ nullptr }
-    , agents_monitor_{ "agents-monitor" } {
+    , agents_monitor_{ "agents-monitor" }
+    , memory_agent_{ nullptr } {
 
     log_debug("Hash Index Size: %lu", index_config.table_size);
     hash_index_.Initialize(index_config);
@@ -195,7 +196,9 @@ class FasterKv {
 
     if (memory_agent_.get() != nullptr) {
       log_debug("Agents thread [check_interval: %lus]", agents_config.observation_period_secs);
-      agents_monitor_.Launch(&FasterKv::MonitorSystem, this);
+      agents_monitor_.Launch([this](BackgroundThread* ctx) {
+        MonitorSystem(ctx);
+      });
     } else {
       log_info("Skipping AGENT MONITOR thread -- no agents enabled.");
     }
@@ -222,12 +225,10 @@ class FasterKv {
       log_debug("Waiting on compaction thread...");
       compaction_thread_.join();
     }
-
     // Agents monitor thread
-    if (agents_monitor_.launched) {
-      agents_monitor_.SignalShutdown();
+    if (agents_monitor_.HasLaunched()) {
       log_debug("Waiting on agent monitor thread...");
-      agents_monitor_.thread.join();
+      agents_monitor_.Shutdown();
     }
   }
 
@@ -420,7 +421,7 @@ class FasterKv {
   // Auto-compaction daemon
   void AutoCompactHlog();
   // Agents daemon
-  void MonitorSystem();
+  void MonitorSystem(BackgroundThread* ctx);
 
   /// Access the current and previous (thread-local) execution contexts.
   const ExecutionContext& thread_ctx() const {
@@ -478,75 +479,6 @@ class FasterKv {
   static constexpr int kNumCompactionThreads = 8;
   static constexpr bool fold_over_snapshot = true;
 
-  class BackgroundThread {
-   public:
-    BackgroundThread(const std::string& name_)
-      : launched{ false }
-      , exit{ false }
-      , active{ false }
-      , name{ name_ } {
-    }
-
-    template <class F, class... Args>
-    void Launch(F&& f, Args&&... args) {
-      Resume();
-      thread = std::move(std::thread(f, args...));
-      launched.store(true);
-    }
-
-    void Resume(bool expected_inactive = true) {
-      bool is_active = active.load();
-      if (!is_active) {
-        while(!is_active && active.compare_exchange_strong(is_active, true)) {
-          std::this_thread::yield();
-        }
-
-        active_cv.notify_one();
-      } else if (expected_inactive) {
-        log_warn("Background thread [%s] expected to be *inactive* "
-                 "-- was active instead!", name.c_str());
-      }
-    }
-
-    void Pause(bool expected_active = true) {
-      bool is_active = active.load();
-      if (is_active) {
-        while(is_active && active.compare_exchange_strong(is_active, false)) {
-          std::this_thread::yield();
-        }
-      } else if (expected_active) {
-        log_warn("Background thread [%s] expected to be *active* "
-                 "-- was inactive instead!", name.c_str());
-      }
-    }
-
-    void BlockUntilActivation() {
-      std::unique_lock<std::mutex> lk{ mtx };
-      active_cv.wait(lk, [this]{ return active.load() || exit.load(); });
-    }
-
-    void BlockUntilNextCheck(const std::chrono::seconds& max_sleep_duration) {
-      std::unique_lock<std::mutex> lk{ mtx };
-      sleep_cv.wait_for(lk, max_sleep_duration,
-        [this]{ return !active.load() || exit.load(); });
-    }
-
-    void SignalShutdown() {
-      exit.store(true);
-      Pause(false);
-    }
-
-    std::string name;
-    std::thread thread;
-
-    std::atomic<bool> launched;
-    std::atomic<bool> exit;
-    std::atomic<bool> active;
-    std::condition_variable active_cv;
-    std::condition_variable sleep_cv;
-    std::mutex mtx;
-  };
-
   const bool read_cache_enabled_;
 
   /// Initial size of the index table
@@ -594,11 +526,10 @@ class FasterKv {
 
   // Agents
   AgentsConfig agents_config_;
-  MemoryAllocation memory_allocation_;
+  MonitorThread agents_monitor_;
 
   std::unique_ptr<MemoryAgent> memory_agent_;
-
-  BackgroundThread agents_monitor_;
+  MemoryAllocation memory_allocation_;
 
   struct ResizeContext {
     ResizeContext(std::string name_)
@@ -4670,8 +4601,8 @@ void FasterKv<K, V, D, H, OH>::AutoCompactHlog() {
 }
 
 template <class K, class V, class D, class H, class OH>
-void FasterKv<K, V, D, H, OH>::MonitorSystem() {
-  auto& thread_ctx = agents_monitor_;
+void FasterKv<K, V, D, H, OH>::MonitorSystem(BackgroundThread* ctx) {
+  auto& thread_ctx = *(static_cast<MonitorThread*>(ctx));
   auto observation_period_secs = agents_config_.observation_period_secs;
 
   std::mutex mtx;
@@ -4693,10 +4624,9 @@ void FasterKv<K, V, D, H, OH>::MonitorSystem() {
   thread_ctx.BlockUntilNextCheck(observation_period_secs);
 
   MemoryAllocation new_allocation;
-  while (!thread_ctx.exit.load()) {
+  while (!thread_ctx.ShouldExit()) {
 
-    while(thread_ctx.active.load()) {
-
+    while(thread_ctx.IsActive()) {
       uint32_t tail_address_page = hlog.GetTailAddress().page();
       if (!memory_agent_->ShouldUpdateAllocation(tail_address_page, new_allocation)) {
         // wait until next check

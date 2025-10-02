@@ -7,6 +7,7 @@
 
 #include "alloc.h"
 #include "auto_ptr.h"
+#include "constants.h"
 #include "light_epoch.h"
 #include "record.h"
 #include "persistent_memory_malloc.h"
@@ -463,29 +464,26 @@ class ConcurrentLogPageIterator {
   typedef typename F::value_t value_t;
   typedef typename F::hlog_t hlog_t;
   typedef typename F::disk_t disk_t;
-  typedef Record<key_t, value_t> record_t;
   typedef ConcurrentLogPage<key_t, value_t> concurrent_log_page_t;
   typedef ConcurrentLogPageIterator<faster_t> log_page_iter_t;
 
   static_assert(hlog_t::kPageSize == Address::kMaxOffset + 1);
 
-  ConcurrentLogPageIterator(hlog_t* log, disk_t* disk, LightEpoch* epoch,
-                            Address begin, Address until,
+  ConcurrentLogPageIterator(hlog_t& hlog, disk_t& disk, LightEpoch& epoch,
                             uint16_t num_pages = kDefaultNumPages)
-   : hlog_{ log }
+   : hlog_{ hlog }
    , disk_{ disk }
    , epoch_{ epoch }
-   , head_address_{ begin }
-   , tail_address_{ begin }
-   , until_{ until }
-   , num_pages_{ num_pages } {
+   , head_address_{ Address::kInvalidAddress }
+   , tail_address_{ Address::kInvalidAddress }
+   , until_address{ Address::kInvalidAddress }
+   , num_pages_{ num_pages }
+   , current_page_{ 0 } {
     // Allocate pages
     pages_ = new concurrent_log_page_t[num_pages];
     for (uint16_t idx = 0; idx < num_pages; ++idx) {
-      pages_[idx].Allocate(log->sector_size);
+      pages_[idx].Allocate(hlog.sector_size);
     }
-    // Issue first read requests
-    PrefetchNextPages();
   }
 
   ~ConcurrentLogPageIterator() {
@@ -499,6 +497,17 @@ class ConcurrentLogPageIterator {
   ConcurrentLogPageIterator(const ConcurrentLogPageIterator& from) = delete;
   ConcurrentLogPageIterator& operator=(const ConcurrentLogPageIterator& from) = delete;
 
+  void Initialize(Address begin, Address until) {
+    head_address_.store(begin);
+    tail_address_.store(begin);
+    // scan until this address
+    until_address = until;
+
+    // Issue first read requests
+    PrefetchNextPages();
+  }
+
+ private:
   /// Action to be performed for when all threads have agreed that a page is processed.
   class OnPageProcessed_Context : public IAsyncContext {
    public:
@@ -555,9 +564,13 @@ class ConcurrentLogPageIterator {
     size_t bytes_to_read;
   };
 
+ public:
   inline concurrent_log_page_t& Page(uint32_t page) {
     assert(page <= Address::kMaxPage);
     return pages_[page % num_pages_];
+  }
+  inline concurrent_log_page_t& CurrentPage() {
+    return Page(current_page_.load());
   }
 
   concurrent_log_page_t* GetNextPage(uint32_t old_page, bool& pages_available) {
@@ -566,11 +579,10 @@ class ConcurrentLogPageIterator {
     PrefetchNextPages();
 
     Address head_address = head_address_.load();
-
     uint32_t next_page = old_page + 1;
-    pages_available = (old_page != head_address.page()) || (Address{ next_page, 0 } < until_);
+    pages_available = (old_page < head_address.page()) || // page on-disk
+                      (Address{ next_page, 0 } < until_address); // page in range
     if (!pages_available) {
-      // No more pages..
       return nullptr;
     }
 
@@ -579,10 +591,10 @@ class ConcurrentLogPageIterator {
       // or thread that was working on a previous page
       auto& page = Page(head_address.page());
       if (page.Ready()) {
+        TryUpdateCurrentPage(head_address.page());
         return &page;
       } else {
-        // retry...
-        return nullptr;
+        return nullptr; // retry...
       }
     }
 
@@ -590,11 +602,12 @@ class ConcurrentLogPageIterator {
     auto& page = Page(next_page);
     if (!page.Ready()) {
       // Can't access the next page yet
-      disk_->TryComplete();
+      disk_.TryComplete();
       return nullptr;
     }
 
     ShiftHeadAddress(head_address);
+    TryUpdateCurrentPage(next_page);
     return &page;
   }
 
@@ -633,6 +646,16 @@ class ConcurrentLogPageIterator {
   }
 
  private:
+  inline void TryUpdateCurrentPage(uint32_t next_page) {
+    uint32_t old_page;
+    do {
+      old_page = current_page_.load();
+      if (next_page <= old_page) {
+        break;
+      }
+    } while (!current_page_.compare_exchange_strong(old_page, next_page));
+  }
+
   inline void ShiftHeadAddress(Address head_address) {
     Address desired_head_address{ head_address.page() + 1, 0 };
     bool won_cas = head_address_.compare_exchange_strong(head_address, desired_head_address);
@@ -641,14 +664,14 @@ class ConcurrentLogPageIterator {
       IAsyncContext* context_copy;
       Status result = context.DeepCopy(context_copy);
       assert(result == Status::Ok);
-      epoch_->BumpCurrentEpoch(OnPageProcessed, context_copy);
+      epoch_.BumpCurrentEpoch(OnPageProcessed, context_copy);
     }
   }
 
   inline void PrefetchNextPages() {
     while (true) {
       Address tail_address = tail_address_.load();
-      if (tail_address >= until_) {
+      if (tail_address >= until_address) {
         break;
       }
       // Has page been processed?
@@ -661,16 +684,15 @@ class ConcurrentLogPageIterator {
       if (won_cas) {
         // Issue read request for this page
         ConcurrentLogPageStatus expected{ ReadStatus::Read, CloseStatus::Closed };
-        bool success = page.status.compare_exchange_strong(expected,
-          ConcurrentLogPageStatus{ ReadStatus::InProgress, CloseStatus::Closed }
-        );
+        bool success = page.status.compare_exchange_strong(
+                          expected, ConcurrentLogPageStatus{ ReadStatus::InProgress, CloseStatus::Closed });
         if (!success) {
           throw std::runtime_error{ "not possible" };
         }
         IssueReadAsyncRequest(Page(tail_address.page()), tail_address);
       }
     }
-    disk_->TryComplete();
+    disk_.TryComplete();
   }
 
   inline void IssueReadAsyncRequest(concurrent_log_page_t& page, Address& start_address) {
@@ -683,32 +705,32 @@ class ConcurrentLogPageIterator {
     if (start_address.offset() != 0) {
       bytes_to_read -= start_address.offset();
       // Keep consistent with the device alignment
-      uint32_t delta = hlog_->sector_size - (bytes_to_read % hlog_->sector_size);
+      uint32_t delta = hlog_.sector_size - (bytes_to_read % hlog_.sector_size);
       bytes_to_read += delta;
       buffer_offset = start_address.offset() - delta;
     }
     // Account for when stopping inside a page
-    else if (start_address + hlog_t::kPageSize > until_) {
-      bytes_to_read = static_cast<uint32_t>((until_ - start_address).control());
+    else if (start_address + hlog_t::kPageSize > until_address) {
+      bytes_to_read = static_cast<uint32_t>((until_address - start_address).control());
       // Keep consistent with the device alignment
-      bytes_to_read += hlog_->sector_size - (bytes_to_read % hlog_->sector_size);
+      bytes_to_read += hlog_.sector_size - (bytes_to_read % hlog_.sector_size);
     }
-    assert(bytes_to_read % hlog_->sector_size == 0);
-    assert(buffer_offset % hlog_->sector_size == 0);
+    assert(bytes_to_read % hlog_.sector_size == 0);
+    assert(buffer_offset % hlog_.sector_size == 0);
 
-    if (start_address >= hlog_->head_address.load()) {
+    if (start_address >= hlog_.head_address.load()) {
       // Copy page contents from memory
       // NOTE: this is needed, since pages stored in memory may be soon flushed to disk
-      memcpy(page.buffer() + buffer_offset, hlog_->Page(start_address.page()) + buffer_offset, bytes_to_read);
+      memcpy(page.buffer() + buffer_offset, hlog_.Page(start_address.page()) + buffer_offset, bytes_to_read);
       // Initialize page
-      page.Initialize(start_address, until_);
+      page.Initialize(start_address, until_address);
       // mark page ready
       page.status.store(ConcurrentLogPageStatus{ ReadStatus::Read, CloseStatus::Open });
     }
     else {
       // Issue an IO to the persistent layer in an async fashion
-      OnPageRead_Context context{ this, start_address, until_, bytes_to_read };
-      hlog_->file->ReadAsync(Address{ start_address.page(), buffer_offset }.control(),
+      OnPageRead_Context context{ this, start_address, until_address, bytes_to_read };
+      hlog_.file->ReadAsync(Address{ start_address.page(), buffer_offset }.control(),
                             reinterpret_cast<void*>(page.buffer() + buffer_offset),
                             bytes_to_read, OnPageRead, context);
     }
@@ -716,21 +738,24 @@ class ConcurrentLogPageIterator {
 
  private:
   /// The underlying hybrid log to scan over.
-  hlog_t* hlog_;
+  hlog_t& hlog_;
   /// Pointer to the disk hLog was allocated under. Required so that we
   /// can make sure that reads issued to the persistent layer complete.
-  disk_t* disk_;
-  ///
-  LightEpoch* epoch_;
+  disk_t& disk_;
+  /// The epoch framework to be used for async operations.
+  LightEpoch& epoch_;
   // if page < head_address_.page(), it will be dropped from the circular buffer
   AtomicAddress head_address_;
   /// Logical address within the log which we will scan next.
   AtomicAddress tail_address_;
   /// Logical address within the log at which to stop scanning.
-  Address until_;
+  Address until_address;
   /// Page collection
   concurrent_log_page_t* pages_;
+  /// Number of pages in the collection
   uint16_t num_pages_;
+  /// Current page index
+  std::atomic<uint32_t> current_page_;
 };
 
 

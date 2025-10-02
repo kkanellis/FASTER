@@ -191,7 +191,7 @@ class MemoryAgent {
 
     // cache-miss
     int32_t head_address_page = static_cast<int32_t>(tail_address_page) - \
-                                static_cast<int32_t>(current_allocation.rc_budget / Histogram::kPageSize));
+                                static_cast<int32_t>(current_allocation.rc_budget / Histogram::kPageSize);
     int32_t from_page = std::max(static_cast<int32_t>(0), head_address_page - kMaxNumFilters);
 
     for (int32_t evicted_page = head_address_page; evicted_page >= from_page; evicted_page--) {

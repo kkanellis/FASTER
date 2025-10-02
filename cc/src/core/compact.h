@@ -44,10 +44,8 @@ struct ConcurrentCompactionThreadsContext {
     iter = iter_;
     to_other_store = to_other_store_;
 
-    thread_finished.clear();
-    for (size_t idx = 0; idx < n_threads_; ++idx) {
-      thread_finished.emplace_back(false);
-    }
+    thread_finished.resize(n_threads_);
+    std::fill(thread_finished.begin(), thread_finished.end(), false);
     active_threads.store(0);
     pages_available.store(true);
   }

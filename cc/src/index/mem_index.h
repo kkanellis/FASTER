@@ -698,11 +698,13 @@ inline void MemHashIndex<D, HID>::GrowSetup(GrowCompleteCallback callback) {
   uint8_t current_version = this->resize_info.version;
   assert(current_version == 0 || current_version == 1);
   uint8_t next_version = 1 - current_version;
-  uint64_t num_chunks = std::max(size() / grow_state_t::kHashTableChunkSize, (uint64_t)1);
+
+  // Each thread will split one segement (chunk) of the hash table at a time.
+  uint64_t num_chunks = table_[current_version].num_segments();
   grow_state_->Initialize(callback, current_version, num_chunks);
 
-  // Initialize the next version of our hash table to be twice the size of the current version.
-  table_[next_version].Initialize(size() * 2, this->disk_.log().alignment());
+  // Initialize (not allocate!) the next version of our hash table to be twice the size of the current version
+  table_[next_version].Initialize(size() * 2, this->disk_.log().alignment(), false);
   overflow_buckets_allocator_[next_version].Initialize(this->disk_.log().alignment(), this->epoch_);
 }
 
@@ -721,30 +723,35 @@ inline void MemHashIndex<D, HID>::Grow() {
 
   for(uint64_t chunk = grow_state_->next_chunk++;
         chunk < grow_state_->num_chunks;
-        chunk = grow_state_->next_chunk++) {
+        chunk = grow_state_->next_chunk++)
+  {
 
     uint64_t old_size = table_[old_version].size();
     uint64_t new_size = table_[new_version].size();
     // Currently only size-doubling is supported
     assert(new_size == old_size * 2);
-    // Split this chunk.
-    uint64_t upper_bound;
-    if(chunk + 1 < grow_state_->num_chunks) {
-      // All chunks but the last chunk contain kGrowHashTableChunkSize elements.
-      upper_bound = grow_state_t::kHashTableChunkSize;
-    } else {
-      // Last chunk might contain more or fewer elements.
-      upper_bound = old_size - (chunk * grow_state_t::kHashTableChunkSize);
+
+    auto& old_segment = table_[old_version].segment(chunk);
+    auto& new_segment0 = table_[new_version].segment(chunk);
+
+    assert(table_[new_version].kNumBucketsPerSegment % old_size == 0 || // hash table fits in a single segment (wrt power of 2)
+           old_size % table_[new_version].kNumBucketsPerSegment == 0);  // hash table spans multiple segments (wrt power of 2)
+    auto& new_segment1 = table_[new_version].segment(chunk + old_size / table_[new_version].kNumBucketsPerSegment);
+    const bool same_new_segment = (&new_segment0 == &new_segment1);
+
+    new_segment0.Allocate();
+    if (!same_new_segment) {
+      // Only allocate if the two segments are different.
+      // NOTE: Segments can be the same if the old table size is very small.
+      new_segment1.Allocate();
     }
 
-    for(uint64_t idx = 0; idx < upper_bound; ++idx) {
+    for(uint64_t idx = 0; idx < old_segment.num_buckets(); ++idx) {
       // Split this (chain of) bucket(s).
-      hash_bucket_t* old_bucket = &table_[old_version].bucket(
-                                 chunk * grow_state_t::kHashTableChunkSize + idx);
-      hash_bucket_t* new_bucket0 = &table_[new_version].bucket(
-                                  chunk * grow_state_t::kHashTableChunkSize + idx);
-      hash_bucket_t* new_bucket1 = &table_[new_version].bucket(
-                                  old_size + chunk * grow_state_t::kHashTableChunkSize + idx);
+      hash_bucket_t* old_bucket = &old_segment.bucket(idx);
+      hash_bucket_t* new_bucket0 = &new_segment0.bucket(idx);
+      hash_bucket_t* new_bucket1 = &new_segment1.bucket(idx + (!same_new_segment ? 0 : old_size));
+
       uint32_t new_entry_idx0 = 0;
       uint32_t new_entry_idx1 = 0;
       while(true) {
@@ -754,11 +761,12 @@ inline void MemHashIndex<D, HID>::Grow() {
             // Nothing to do.
             continue;
           } else if(old_entry.address() < head_address) {
-            // Can't tell which new bucket the entry should go into; put it in both.
+            // Old entry on-disk. Can't tell which new bucket the entry should go into; put it in both.
             AddHashEntry(new_bucket0, new_entry_idx0, new_version, old_entry);
             AddHashEntry(new_bucket1, new_entry_idx1, new_version, old_entry);
             continue;
           }
+          // Old entry in-memory. Need to check its key's hash to see which new bucket it should go into.
           const record_t* record = reinterpret_cast<const record_t*>(
                                       grow_state_->hlog->Get(old_entry.address()));
 
@@ -794,6 +802,9 @@ inline void MemHashIndex<D, HID>::Grow() {
         }
       }
     }
+    // Finished splitting this chunk of the old hash table.
+    old_segment.Free();
+
     // Done with this chunk.
     if(--grow_state_->num_pending_chunks == 0) {
       // Free the old hash table.

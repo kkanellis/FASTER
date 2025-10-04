@@ -17,6 +17,62 @@ using namespace FASTER::core;
 namespace FASTER {
 namespace index {
 
+
+template <class HB>
+class HashTableSegment {
+ public:
+  typedef HB hash_bucket_t;
+
+  HashTableSegment(uint64_t num_buckets, uint64_t alignment, bool allocate = true)
+    : buckets_{ nullptr }
+    , num_buckets_{ num_buckets }
+    , alignment_{ alignment }
+  {
+    if(allocate) {
+      Allocate();
+    }
+  }
+
+  void Allocate() {
+    buckets_ = reinterpret_cast<hash_bucket_t*>(
+      core::aligned_alloc(alignment_, num_buckets_ * sizeof(hash_bucket_t)));
+    Reset();
+  }
+  void Free() {
+    if(buckets_) {
+      aligned_free(buckets_);
+      buckets_ = nullptr;
+    }
+  }
+  void Reset() {
+    if(buckets_) {
+      std::memset(reinterpret_cast<void*>(buckets_), 0, num_buckets_ * sizeof(hash_bucket_t));
+    }
+  }
+
+  const hash_bucket_t& bucket(uint32_t index) const {
+    assert(buckets_ && index < num_buckets_);
+    return buckets_[index];
+  }
+  hash_bucket_t& bucket(uint32_t index) {
+    assert(buckets_ && index < num_buckets_);
+    return buckets_[index];
+  }
+  inline hash_bucket_t* data() {
+    return buckets_;
+  }
+
+  const uint64_t num_buckets() const {
+    return num_buckets_;
+  }
+
+ private:
+  hash_bucket_t* buckets_;
+  uint64_t num_buckets_;
+  uint64_t alignment_;
+};
+
+
 /// The hash table itself: a sized array of HashBuckets.
 template <class D, class HID>
 class InternalHashTable {
@@ -26,10 +82,22 @@ class InternalHashTable {
 
   typedef typename HID::key_hash_t key_hash_t;
   typedef typename HID::hash_bucket_t hash_bucket_t;
+  static_assert(sizeof(hash_bucket_t) == Constants::kCacheLineBytes,
+                "Size of `hash_bucket_t` should be exactly one cache line");
+
+  typedef HashTableSegment<hash_bucket_t> hash_table_segment_t;
+  static constexpr uint64_t kSegmentSize = 32UL * (1 << 20UL); // 32 MiB
+  static_assert(kSegmentSize >= sizeof(hash_bucket_t));
+  static_assert(kSegmentSize % sizeof(hash_bucket_t) == 0);
+
+  static constexpr uint64_t kNumBucketsPerSegment = kSegmentSize / sizeof(hash_bucket_t);
+  static_assert(Utility::IsPowerOfTwo(kNumBucketsPerSegment));
+  static constexpr size_t kBucketOffsetBits = core::log2(kNumBucketsPerSegment);
 
   InternalHashTable()
-    : buckets_{ nullptr }
-    , size_{ 0 }
+    : ht_segments_{ nullptr }
+    , num_segments_{ 0 }
+    , num_buckets_{ 0 }
     , disk_{ nullptr }
     , pending_checkpoint_writes_{ 0 }
     , pending_recover_reads_{ 0 }
@@ -40,26 +108,31 @@ class InternalHashTable {
   }
 
   ~InternalHashTable() {
-    if(buckets_) {
-      core::aligned_free(buckets_);
-    }
+    Uninitialize();
   }
 
-  inline void Initialize(uint64_t new_size, uint64_t alignment) {
-    assert(new_size < INT32_MAX);
-    assert(Utility::IsPowerOfTwo(new_size));
+  inline void Initialize(uint64_t new_num_buckets, uint64_t alignment, bool allocate = true) {
+    assert(new_num_buckets < INT32_MAX);
+    assert(Utility::IsPowerOfTwo(new_num_buckets));
+    assert(new_num_buckets < kNumBucketsPerSegment || new_num_buckets % kNumBucketsPerSegment == 0);
     assert(Utility::IsPowerOfTwo(alignment));
     assert(alignment >= Constants::kCacheLineBytes);
 
-    if(size_ != new_size) {
-      size_ = new_size;
-      if(buckets_) {
-        aligned_free(buckets_);
+    if(num_buckets_ != new_num_buckets) {
+      Uninitialize();
+      num_buckets_ = new_num_buckets;
+      num_segments_ = (num_buckets_ > kNumBucketsPerSegment) ? num_buckets_ / kNumBucketsPerSegment : 1;
+      uint64_t buckets_per_segment = (num_segments_ == 1) ? num_buckets_ : kNumBucketsPerSegment;
+
+      ht_segments_ = reinterpret_cast<hash_table_segment_t*>(
+        core::aligned_alloc(Constants::kCacheLineBytes, num_segments_ * sizeof(hash_table_segment_t)));
+      for (uint32_t idx = 0; idx < num_segments_; idx++) {
+        new (&ht_segments_[idx]) hash_table_segment_t(buckets_per_segment, alignment, allocate);
       }
-      buckets_ = reinterpret_cast<hash_bucket_t*>(core::aligned_alloc(alignment,
-                 size_ * sizeof(hash_bucket_t)));
     }
-    std::memset(reinterpret_cast<void*>(buckets_), 0, size_ * sizeof(hash_bucket_t));
+    for (uint32_t idx = 0; idx < num_segments_; idx++) {
+      ht_segments_[idx].Reset();
+    }
 
     // No checkpointing is in progress
     assert(pending_checkpoint_writes_ == 0);
@@ -71,11 +144,15 @@ class InternalHashTable {
   }
 
   inline void Uninitialize() {
-    if(buckets_) {
-      aligned_free(buckets_);
-      buckets_ = nullptr;
+    if(ht_segments_) {
+      for (uint32_t idx = 0; idx < num_segments_; idx++) {
+        ht_segments_[idx].Free();
+      }
+      aligned_free(ht_segments_);
+      ht_segments_ = nullptr;
     }
-    size_ = 0;
+    num_segments_ = 0;
+    num_buckets_ = 0;
 
     // No checkpointing is in progress
     assert(pending_checkpoint_writes_ == 0);
@@ -88,27 +165,40 @@ class InternalHashTable {
 
   /// Get the bucket specified by the hash.
   inline const hash_bucket_t& bucket(key_hash_t hash) const {
-    size_t index = hash.hash_table_index(size_);
-    return buckets_[index];
+    size_t index = hash.hash_table_index(num_buckets_);
+    return ht_segments_[index >> kBucketOffsetBits].bucket(index & (kNumBucketsPerSegment - 1));
   }
   inline hash_bucket_t& bucket(key_hash_t hash) {
-    size_t index = hash.hash_table_index(size_);
-    return buckets_[index];
+    size_t index = hash.hash_table_index(num_buckets_);
+    return ht_segments_[index >> kBucketOffsetBits].bucket(index & (kNumBucketsPerSegment - 1));
+  }
+  /// (Used by GC/Grow and called by unit tests.)
+  inline hash_bucket_t& bucket(uint64_t index) {
+    assert(index < num_buckets_);
+    return ht_segments_[index >> kBucketOffsetBits].bucket(index & (kNumBucketsPerSegment - 1));
+  }
+  /// (Used by DumpDistribution.)
+  inline hash_bucket_t& bucket(uint64_t index) const {
+    assert(index < num_buckets_);
+    return ht_segments_[index >> kBucketOffsetBits].bucket(index & (kNumBucketsPerSegment - 1));
   }
 
-  /// Get the bucket specified by the index. (Used by checkpoint/recovery.)
-  inline const hash_bucket_t& bucket(uint64_t idx) const {
-    assert(idx < size_);
-    return buckets_[idx];
+  // (Used by Grow.)
+  inline hash_table_segment_t& segment(uint32_t index) {
+    assert(index < num_segments_);
+    return ht_segments_[index];
   }
-  /// (Used by GC and called by unit tests.)
-  inline hash_bucket_t& bucket(uint64_t idx) {
-    assert(idx < size_);
-    return buckets_[idx];
+  inline const hash_table_segment_t& segment(uint32_t index) const {
+    assert(index < num_segments_);
+    return ht_segments_[index];
   }
+
 
   inline uint64_t size() const {
-    return size_;
+    return num_buckets_;
+  }
+  inline uint64_t num_segments() const {
+    return num_segments_;
   }
 
   // Checkpointing and recovery.
@@ -149,8 +239,9 @@ class InternalHashTable {
   };
 
  private:
-  hash_bucket_t* buckets_;
-  uint64_t size_;
+  hash_table_segment_t* ht_segments_;
+  uint32_t num_segments_;
+  uint64_t num_buckets_;
 
   /// State for ongoing checkpoint/recovery.
   disk_t* disk_;
@@ -182,25 +273,25 @@ Status InternalHashTable<D, HID>::Checkpoint(disk_t& disk, file_t&& file, uint64
     }
   };
 
-  assert(size_ % Constants::kNumMergeChunks == 0);
   disk_ = &disk;
   file_ = std::move(file);
 
   checkpoint_size = 0;
   checkpoint_failed_ = false;
-  uint32_t chunk_size = static_cast<uint32_t>(size_ / Constants::kNumMergeChunks);
-  uint32_t write_size = static_cast<uint32_t>(chunk_size * sizeof(hash_bucket_t));
-  assert(write_size % file_.alignment() == 0);
+  assert((num_segments_  > 1 && kSegmentSize % file_.alignment() == 0) ||
+         (num_segments_ == 1 && (num_buckets_ * sizeof(hash_bucket_t) % file_.alignment() == 0)));
   assert(!checkpoint_pending_);
   assert(pending_checkpoint_writes_ == 0);
   checkpoint_pending_ = true;
-  pending_checkpoint_writes_ = Constants::kNumMergeChunks;
-  for(uint32_t idx = 0; idx < Constants::kNumMergeChunks; ++idx) {
+  pending_checkpoint_writes_ = num_segments_;
+  uint32_t write_size = (num_segments_ == 1) ? (num_buckets_ * sizeof(hash_bucket_t)) : kSegmentSize;
+  for(uint64_t idx = 0; idx < num_segments_; ++idx) {
     AsyncIoContext context{ this };
-    RETURN_NOT_OK(file_.WriteAsync(&bucket(idx * chunk_size), idx * write_size, write_size,
+    RETURN_NOT_OK(file_.WriteAsync(ht_segments_[idx].data(), idx * write_size, write_size,
                                   callback, context));
   }
-  checkpoint_size = size_ * sizeof(hash_bucket_t);
+  checkpoint_size = num_buckets_ * sizeof(hash_bucket_t);
+  assert(checkpoint_size == num_segments_ * kSegmentSize);
   return Status::Ok;
 }
 
@@ -225,30 +316,31 @@ Status InternalHashTable<D, HID>::Checkpoint(disk_t& disk, file_t&& file, uint64
     }
   };
 
-  assert(size_ % Constants::kNumMergeChunks == 0);
   disk_ = &disk;
   file_ = std::move(file);
 
   checkpoint_size = 0;
   checkpoint_failed_ = false;
-  uint32_t chunk_size = static_cast<uint32_t>(size_ / Constants::kNumMergeChunks);
-  uint32_t write_size = static_cast<uint32_t>(chunk_size * sizeof(hash_bucket_t));
-  assert(write_size % file_.alignment() == 0);
+  assert((num_segments_  > 1 && kSegmentSize % file_.alignment() == 0) ||
+         (num_segments_ == 1 && (num_buckets_ * sizeof(hash_bucket_t) % file_.alignment() == 0)));
   assert(!checkpoint_pending_);
   assert(pending_checkpoint_writes_ == 0);
   checkpoint_pending_ = true;
-  pending_checkpoint_writes_ = Constants::kNumMergeChunks;
-  for(uint32_t idx = 0; idx < Constants::kNumMergeChunks; ++idx) {
+  pending_checkpoint_writes_ = num_segments_;
+  uint32_t write_size = (num_segments_ == 1) ? (num_buckets_ * sizeof(hash_bucket_t)) : kSegmentSize;
+  for(uint64_t idx = 0; idx < num_segments_; ++idx) {
     if (!read_cache) {
       AsyncIoContext context{ this };
-      RETURN_NOT_OK(file_.WriteAsync(&bucket(idx * chunk_size), idx * write_size, write_size,
+      RETURN_NOT_OK(file_.WriteAsync(ht_segments_[idx].data(), idx * write_size, write_size,
                                     callback, context));
     } else {
-      hash_bucket_t* buckets_chunk = reinterpret_cast<hash_bucket_t*>(core::aligned_alloc(
-                                        file_.alignment(), chunk_size * sizeof(hash_bucket_t)));
-      memcpy(reinterpret_cast<void*>(buckets_chunk), &bucket(idx * chunk_size), write_size);
-      for (uint32_t chunk = 0; chunk < chunk_size; chunk++) {
-        read_cache->SkipBucket(&buckets_chunk[chunk]);
+      hash_bucket_t* buckets_chunk = reinterpret_cast<hash_bucket_t*>(
+                                      core::aligned_alloc(file_.alignment(), write_size));
+      memcpy(reinterpret_cast<void*>(buckets_chunk), ht_segments_[idx].data(), write_size);
+
+      uint32_t num_chunks = (num_segments_ == 1) ? num_buckets_ : kNumBucketsPerSegment;
+      for (uint32_t chunk = 0; chunk < num_chunks; chunk++) {
+        read_cache->SkipBucket(&ht_segments_[idx].bucket(chunk));
       }
 
       AsyncIoContext context{ this, buckets_chunk };
@@ -256,7 +348,7 @@ Status InternalHashTable<D, HID>::Checkpoint(disk_t& disk, file_t&& file, uint64
                                     callback, context));
     }
   }
-  checkpoint_size = size_ * sizeof(hash_bucket_t);
+  checkpoint_size = num_buckets_ * sizeof(hash_bucket_t);
   return Status::Ok;
 }
 

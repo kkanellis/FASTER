@@ -7,10 +7,8 @@
 #include <cassert>
 #include <cstdint>
 
-#include "persistent_memory_malloc.h"
-
 namespace FASTER {
-namespace core {
+namespace index {
 
 typedef void(*GrowCompleteCallback)(uint64_t new_size);
 
@@ -75,4 +73,4 @@ class GrowState : public GrowStateBase<T> {
 };
 
 }
-} // namespace FASTER::core
+} // namespace FASTER::index

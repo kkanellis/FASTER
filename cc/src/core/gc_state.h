@@ -9,7 +9,6 @@
 
 #include "address.h"
 #include "async.h"
-#include "utility.h"
 
 namespace FASTER {
 namespace core {

@@ -7,10 +7,8 @@
 #include <cassert>
 #include <cstdint>
 
-#include "persistent_memory_malloc.h"
-
 namespace FASTER {
-namespace core {
+namespace index {
 
 typedef void(*CompactCompleteCallback)();
 
@@ -54,5 +52,4 @@ class CompactState {
 };
 
 }
-} // namespace FASTER::core
-
+} // namespace FASTER::index

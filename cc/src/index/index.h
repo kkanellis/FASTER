@@ -4,11 +4,14 @@
 #pragma once
 
 #include "../core/checkpoint_state.h"
+#include "../core/gc_state.h"
 #include "../core/internal_contexts.h"
 #include "../core/key_hash.h"
 #include "../core/light_epoch.h"
 #include "../core/persistent_memory_malloc.h"
 
+#include "compact_state.h"
+#include "grow_state.h"
 #include "hash_bucket.h"
 #include "hash_table.h"
 

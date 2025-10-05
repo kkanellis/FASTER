@@ -13,7 +13,6 @@ set (FASTER_HEADERS
   core/f2.h
   core/faster.h
   core/gc_state.h
-  core/grow_state.h
   core/guid.h
   core/internal_contexts.h
   core/internal_contexts_f2.h
@@ -36,8 +35,10 @@ set (FASTER_HEADERS
   device/null_disk.h
   environment/file.h
   environment/file_common.h
+  index/compact_state.h
   index/cold_index.h
   index/cold_index_contexts.h
+  index/grow_state.h
   index/hash_bucket.h
   index/hash_table.h
   index/index.h

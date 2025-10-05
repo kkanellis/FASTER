@@ -44,6 +44,11 @@ enum class Phase : uint8_t {
   GROW_PREPARE,
   /// - Each thread copies a chunk of the old hash table into the new hash table.
   GROW_IN_PROGRESS,
+  /// Compact-index phases.
+  /// - Each thread waits for all other threads before starting index compaction.
+  COMPACT_PREPARE,
+  /// - Each thread performs its portion of the compaction work.
+  COMPACT_IN_PROGRESS,
   INVALID
 };
 

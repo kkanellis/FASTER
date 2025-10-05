@@ -6,6 +6,7 @@
 #include "../core/async.h"
 #include "../core/async_result_types.h"
 #include "../core/checkpoint_state.h"
+#include "../core/compact_state.h"
 #include "../core/faster.h"
 #include "../core/gc_state.h"
 #include "../core/grow_state.h"
@@ -66,12 +67,14 @@ class ColdIndex : public IHashIndex<D> {
 
   typedef GcStateColdIndex gc_state_t;
   typedef GrowState<hlog_t> grow_state_t;
+  typedef CompactState compact_state_t;
 
   ColdIndex(const std::string& root_path, disk_t& disk, LightEpoch& epoch,
-            gc_state_t& gc_state, grow_state_t& grow_state)
+            gc_state_t& gc_state, grow_state_t& grow_state, compact_state_t& compact_state)
     : IHashIndex<D>(root_path, disk, epoch)
     , gc_state_{ &gc_state }
     , grow_state_{ &grow_state }
+    , compact_state_{ &compact_state }
     , table_size_{ 0 }
     , serial_num_{ 0 } {
       // create cold index root path
@@ -171,6 +174,10 @@ class ColdIndex : public IHashIndex<D> {
 
   template <class R>
   void Grow() {
+    throw std::runtime_error{ "Not Implemented!" };
+  }
+  // Compaction related methods
+  void Compact() {
     throw std::runtime_error{ "Not Implemented!" };
   }
 
@@ -276,6 +283,7 @@ class ColdIndex : public IHashIndex<D> {
 
   gc_state_t* gc_state_;
   grow_state_t* grow_state_;
+  compact_state_t* compact_state_;
 
  public:
   std::unique_ptr<store_t> store_;

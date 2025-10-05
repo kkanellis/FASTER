@@ -294,7 +294,8 @@ class LightEpoch {
              table_[idx].phase_finished.load() == Phase::INDEX_CHKPT ||
              table_[idx].phase_finished.load() == Phase::PERSISTENCE_CALLBACK ||
              table_[idx].phase_finished.load() == Phase::GC_IN_PROGRESS ||
-             table_[idx].phase_finished.load() == Phase::GROW_IN_PROGRESS);
+             table_[idx].phase_finished.load() == Phase::GROW_IN_PROGRESS ||
+             table_[idx].phase_finished.load() == Phase::COMPACT_IN_PROGRESS);
       table_[idx].phase_finished.store(Phase::REST);
     }
   }

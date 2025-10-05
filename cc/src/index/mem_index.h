@@ -6,6 +6,7 @@
 #include "../core/async.h"
 #include "../core/async_result_types.h"
 #include "../core/checkpoint_state.h"
+#include "../core/compact_state.h"
 #include "../core/gc_state.h"
 #include "../core/grow_state.h"
 #include "../core/internal_contexts.h"
@@ -49,6 +50,7 @@ class MemHashIndex : public IHashIndex<D> {
 
   typedef GcStateInMemIndex gc_state_t;
   typedef GrowState<hlog_t> grow_state_t;
+  typedef CompactState compact_state_t;
 
   static constexpr bool HasOverflowBucket = has_overflow_entry<typename HID::hash_bucket_t>::value;
   friend struct HashBucketOverflowEntryHelper<D, HID, HasOverflowBucket>;
@@ -58,10 +60,12 @@ class MemHashIndex : public IHashIndex<D> {
   friend class ColdIndex;
 
   MemHashIndex(const std::string& root_path, disk_t& disk, LightEpoch& epoch,
-               gc_state_t& gc_state, grow_state_t& grow_state)
+               gc_state_t& gc_state, grow_state_t& grow_state,
+               compact_state_t& compact_state)
     : IHashIndex<D>(root_path, disk, epoch)
     , gc_state_{ &gc_state }
-    , grow_state_{ &grow_state } {
+    , grow_state_{ &grow_state }
+    , compact_state_{ &compact_state } {
   }
 
   struct Config {
@@ -137,6 +141,10 @@ class MemHashIndex : public IHashIndex<D> {
 
   template<class R>
   void Grow();
+
+  // Index compact related methods
+  void CompactSetup(CompactCompleteCallback callback);
+  void Compact();
 
   // Compact index by moving valid entries from deeper overflow buckets
   // to empty ones (i.e., "holes") available earlier.
@@ -219,6 +227,7 @@ class MemHashIndex : public IHashIndex<D> {
  private:
   gc_state_t* gc_state_;
   grow_state_t* grow_state_;
+  compact_state_t* compact_state_;
 
   // An array of size two, that contains the old and new versions of the hash-table
   InternalHashTable<disk_t, hash_index_definition_t> table_[2];
@@ -814,6 +823,71 @@ inline void MemHashIndex<D, HID>::Grow() {
     }
   }
 }
+
+template <class D, class HID>
+inline void MemHashIndex<D, HID>::CompactSetup(CompactCompleteCallback callback) {
+  uint8_t current_version = this->resize_info.version;
+  assert(current_version == 0 || current_version == 1);
+  uint8_t next_version = 1 - current_version;
+
+  uint64_t num_chunks = table_[current_version].num_segments();
+  // Initialize compact state with current index metadata.
+  compact_state_->Initialize(callback, current_version, num_chunks, kMaxCompactionThreads);
+
+  // Initialize (not allocate!) the next version of our hash table to be the same size of the current version
+  table_[next_version].Initialize(size(), this->disk_.log().alignment(), false);
+  overflow_buckets_allocator_[next_version].Initialize(this->disk_.log().alignment(), this->epoch_);
+}
+
+template <class D, class HID>
+inline void MemHashIndex<D, HID>::Compact() {
+  uint8_t old_version = compact_state_->old_version;
+  uint8_t new_version = compact_state_->new_version;
+
+  for (uint64_t chunk = compact_state_->next_chunk++;
+       chunk < compact_state_->num_chunks;
+       chunk = compact_state_->next_chunk++) {
+
+    auto& old_segment = table_[old_version].segment(static_cast<uint32_t>(chunk));
+    auto& new_segment = table_[new_version].segment(static_cast<uint32_t>(chunk));
+    new_segment.Allocate(); // Allocate new segment
+
+    const uint64_t buckets_in_segment = old_segment.num_buckets();
+    for (uint64_t idx = 0; idx < buckets_in_segment; ++idx) {
+      hash_bucket_t* old_bucket = &old_segment.bucket(idx);
+      hash_bucket_t* new_bucket = &new_segment.bucket(idx);
+
+      uint32_t new_entry_idx = 0;
+      while (true) {
+        for (uint32_t old_entry_idx = 0; old_entry_idx < hash_bucket_t::kNumEntries; ++old_entry_idx) {
+          hash_bucket_entry_t old_entry{ old_bucket->entries[old_entry_idx].load() };
+          if (old_entry.unused()) {
+            // Nothing to do.
+            continue;
+          }
+          // Move entry to new table
+          AddHashEntry(new_bucket, new_entry_idx, new_version, old_entry);
+        }
+
+        if (!GetNextBucket(old_bucket, old_version)) {
+          break;
+        }
+      }
+    }
+
+    // Finished compacting this chunk of the old hash table.
+    old_segment.Free();
+
+    // Done with this chunk.
+    if (--compact_state_->num_pending_chunks == 0) {
+      // Free the old hash table.
+      table_[old_version].Uninitialize();
+      overflow_buckets_allocator_[old_version].Uninitialize();
+      break;
+    }
+  }
+}
+
 
 template <class D, class HID>
 inline void MemHashIndex<D, HID>::UnsafeCompact() {

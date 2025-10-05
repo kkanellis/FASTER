@@ -23,7 +23,8 @@ enum class Action : uint8_t {
   CheckpointHybridLog,
   Recover,
   GC,
-  GrowIndex
+  GrowIndex,
+  CompactIndex
 };
 
 struct SystemState {
@@ -139,6 +140,21 @@ struct SystemState {
         assert(false);
         return SystemState(UINT64_MAX);
       }
+      break;
+    case Action::CompactIndex:
+      switch(phase) {
+      case Phase::REST:
+        return SystemState{ Action::CompactIndex, Phase::COMPACT_PREPARE, version };
+      case Phase::COMPACT_PREPARE:
+        return SystemState{ Action::CompactIndex, Phase::COMPACT_IN_PROGRESS, version };
+      case Phase::COMPACT_IN_PROGRESS:
+        return SystemState{ Action::CompactIndex, Phase::REST, version };
+      default:
+        // not reached
+        assert(false);
+        return SystemState(UINT64_MAX);
+      }
+      break;
     default:
       // not reached
       assert(false);

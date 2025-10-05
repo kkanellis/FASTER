@@ -33,6 +33,7 @@
 #include "checkpoint_state.h"
 #include "constants.h"
 #include "compact.h"
+#include "compact_state.h"
 #include "config.h"
 #include "gc_state.h"
 #include "grow_state.h"
@@ -149,7 +150,7 @@ class FasterKv {
     , disk{ filepath, epoch_, config }
     , hlog{ filepath.empty() /*hasNoBackingStorage*/, hlog_mem_size, epoch_, disk, disk.log(), hlog_mutable_fraction, pre_allocate_log }
     , grow_state_{ &hlog }
-    , hash_index_{ filepath, disk, epoch_, gc_state_, grow_state_ }
+    , hash_index_{ filepath, disk, epoch_, gc_state_, grow_state_, compact_state_ }
     , read_cache_{ nullptr }
     , read_cache_enabled_{ rc_config.enabled }
     , min_index_table_size_{ index_config.table_size }
@@ -285,6 +286,7 @@ class FasterKv {
 
   /// Make the hash table larger.
   bool GrowIndex(GrowCompleteCallback caller_callback);
+  bool CompactIndex(CompactCompleteCallback caller_callback);
 
   #ifdef TOML_CONFIG
   static faster_t FromConfigString(const std::string& config);
@@ -412,6 +414,7 @@ class FasterKv {
   /// Grow Index methods
   void HeavyEnter();
   void GrowIndexBlocking();
+  void CompactIndexBlocking();
 
   /// Compaction/Garbage collect methods
   void CompactRecords();
@@ -469,6 +472,8 @@ class FasterKv {
   typename hash_index_t::gc_state_t gc_state_;
   /// Grow (hash table) state.
   typename hash_index_t::grow_state_t grow_state_;
+  /// Compact (hash table) state.
+  typename hash_index_t::compact_state_t compact_state_;
 
  public:
   hash_index_t hash_index_;
@@ -2941,7 +2946,8 @@ inline void FasterKv<K, V, D, H, OH>::HeavyEnter() {
     hash_index_.GarbageCollect(read_cache_.get());
     return;
   }
-  while(thread_ctx().phase == Phase::GROW_PREPARE) {
+  while(thread_ctx().phase == Phase::GROW_PREPARE ||
+        thread_ctx().phase == Phase::COMPACT_PREPARE) {
     // We spin-wait as a simplification
     // Could instead do a "heavy operation" here
     std::this_thread::yield();
@@ -2949,6 +2955,11 @@ inline void FasterKv<K, V, D, H, OH>::HeavyEnter() {
   }
   if(thread_ctx().phase == Phase::GROW_IN_PROGRESS) {
     GrowIndexBlocking();
+    return;
+  }
+  if(thread_ctx().phase == Phase::COMPACT_IN_PROGRESS) {
+    CompactIndexBlocking();
+    return;
   }
 }
 
@@ -2966,6 +2977,23 @@ void FasterKv<K, V, D, H, OH>::GrowIndexBlocking() {
   } else {
     while(system_state_.load().phase == Phase::GROW_IN_PROGRESS) {
       // Spin until all other threads have finished splitting their chunks.
+      std::this_thread::yield();
+    }
+  }
+}
+
+template <class K, class V, class D, class H, class OH>
+void FasterKv<K, V, D, H, OH>::CompactIndexBlocking() {
+  hash_index_.Compact();
+
+  // Thread has finished compacting its part of the hash table.
+  thread_ctx().phase = Phase::REST;
+  if(epoch_.FinishThreadPhase(Phase::COMPACT_IN_PROGRESS)) {
+    GlobalMoveToNextState(SystemState{ Action::CompactIndex, Phase::COMPACT_IN_PROGRESS,
+                                       thread_ctx().version });
+  } else {
+    while(system_state_.load().phase == Phase::COMPACT_IN_PROGRESS) {
+      // Spin until all other threads have finished compacting their chunks.
       std::this_thread::yield();
     }
   }
@@ -3115,6 +3143,28 @@ bool FasterKv<K, V, D, H, OH>::GlobalMoveToNextState(SystemState current_state) 
     case Phase::REST:
       if(grow_state_.callback != nullptr) {
         grow_state_.callback(hash_index_.new_size());
+      }
+      system_state_.store(SystemState{ Action::None, Phase::REST, next_state.version });
+      break;
+    default:
+      // not reached
+      assert(false);
+      break;
+    }
+    break;
+  case Action::CompactIndex:
+    switch(next_state.phase) {
+    case Phase::COMPACT_PREPARE:
+      // This case is handled directly inside CompactIndex().
+      assert(false);
+      break;
+    case Phase::COMPACT_IN_PROGRESS:
+      // Nothing to do; compaction work is performed cooperatively by the threads.
+      hash_index_.resize_info.version = compact_state_.new_version;
+      break;
+    case Phase::REST:
+      if(compact_state_.callback != nullptr) {
+        compact_state_.callback();
       }
       system_state_.store(SystemState{ Action::None, Phase::REST, next_state.version });
       break;
@@ -3353,6 +3403,28 @@ void FasterKv<K, V, D, H, OH>::HandleSpecialPhases() {
         break;
       case Phase::GROW_IN_PROGRESS:
         GrowIndexBlocking();
+        break;
+      default:
+        // do nothing
+        break;
+      }
+      break;
+
+    case Action::CompactIndex:
+      switch(current_state.phase) {
+      case Phase::COMPACT_PREPARE:
+        if(previous_state.phase == Phase::REST) {
+          if(epoch_.FinishThreadPhase(Phase::COMPACT_PREPARE)) {
+            GlobalMoveToNextState(current_state);
+          }
+        } else {
+          // Wait for all other threads to finish their outstanding (synchronous) hash table
+          // operations.
+          std::this_thread::yield();
+        }
+        break;
+      case Phase::COMPACT_IN_PROGRESS:
+        CompactIndexBlocking();
         break;
       default:
         // do nothing
@@ -3631,6 +3703,27 @@ bool FasterKv<K, V, D, H, OH>::GrowIndex(GrowCompleteCallback caller_callback) {
   system_state_.store(next);
 
   // Let this thread know it should be growing the index.
+  Refresh();
+  return true;
+}
+
+template <class K, class V, class D, class H, class OH>
+bool FasterKv<K, V, D, H, OH>::CompactIndex(CompactCompleteCallback caller_callback) {
+  SystemState expected = SystemState{ Action::None, Phase::REST, system_state_.load().version };
+  if(!system_state_.compare_exchange_strong(expected,
+      SystemState{ Action::CompactIndex, Phase::REST, expected.version })) {
+    // An action is already in progress.
+    return false;
+  }
+  epoch_.ResetPhaseFinished();
+
+  // Prepare index for compacting
+  hash_index_.CompactSetup(caller_callback);
+  // Switch system state to CompactIndex
+  SystemState next = SystemState{ Action::CompactIndex, Phase::COMPACT_PREPARE, expected.version };
+  system_state_.store(next);
+
+  // Let this thread know it should be compacting the index.
   Refresh();
   return true;
 }

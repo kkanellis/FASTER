@@ -8,8 +8,12 @@
 #include <utility>
 #include "gtest/gtest.h"
 
+#define private public
+#define protected public
 #include "core/faster.h"
 #include "device/null_disk.h"
+#undef private
+#undef protected
 
 #include "test_types.h"
 
@@ -1969,6 +1973,259 @@ TEST_P(InMemTestParam, GrowHashTable) {
     ASSERT_EQ(Status::Ok, result);
     // All upserts should have inserts (non-atomic).
     ASSERT_EQ(((kNumThreads * (kNumThreads - 1)) / 2) * (kNumRmws / kRange), context.output);
+  }
+
+  store.StopSession();
+}
+
+TEST_P(InMemTestParam, CompactHashTable) {
+  using Key = FixedSizeKey<uint64_t>;
+  using Value = SimpleAtomicValue<uint64_t>;
+  using store_t = FasterKv<Key, Value, FASTER::device::NullDisk>;
+  using hash_bucket_t = typename store_t::hash_index_t::hash_bucket_t;
+  using hash_bucket_entry_t = typename store_t::hash_index_t::hash_bucket_entry_t;
+
+  class UpsertContext : public IAsyncContext {
+  public:
+    using key_t = Key;
+    using value_t = Value;
+
+    UpsertContext(const key_t& key, uint64_t value)
+      : key_{ key }
+      , value_{ value } {
+    }
+
+    UpsertContext(const UpsertContext& other)
+      : key_{ other.key_ }
+      , value_{ other.value_ } {
+    }
+
+    inline const key_t& key() const {
+      return key_;
+    }
+    inline static constexpr uint32_t value_size() {
+      return value_t::size();
+    }
+    inline void Put(value_t& value) {
+      value.value = value_;
+    }
+    inline bool PutAtomic(value_t& value) {
+      value.atomic_value.store(value_);
+      return true;
+    }
+
+  protected:
+    Status DeepCopy_Internal(IAsyncContext*& context_copy) {
+      return IAsyncContext::DeepCopy_Internal(*this, context_copy);
+    }
+
+  private:
+    key_t key_;
+    uint64_t value_;
+  };
+
+  class DeleteContext : public IAsyncContext {
+  public:
+    using key_t = Key;
+    using value_t = Value;
+
+    explicit DeleteContext(const key_t& key)
+      : key_{ key } {
+    }
+
+    DeleteContext(const DeleteContext& other)
+      : key_{ other.key_ } {
+    }
+
+    inline const key_t& key() const {
+      return key_;
+    }
+    inline static constexpr uint32_t value_size() {
+      return value_t::size();
+    }
+
+  protected:
+    Status DeepCopy_Internal(IAsyncContext*& context_copy) {
+      return IAsyncContext::DeepCopy_Internal(*this, context_copy);
+    }
+
+  private:
+    key_t key_;
+  };
+
+  class ReadContext : public IAsyncContext {
+  public:
+    using key_t = Key;
+    using value_t = Value;
+
+    explicit ReadContext(const key_t& key)
+      : key_{ key }
+      , output{ 0 } {
+    }
+
+    ReadContext(const ReadContext& other)
+      : key_{ other.key_ }
+      , output{ other.output } {
+    }
+
+    inline const key_t& key() const {
+      return key_;
+    }
+
+    inline void Get(const value_t& value) {
+      output = value.value;
+    }
+    inline void GetAtomic(const value_t& value) {
+      output = value.atomic_value.load();
+    }
+
+  protected:
+    Status DeepCopy_Internal(IAsyncContext*& context_copy) {
+      return IAsyncContext::DeepCopy_Internal(*this, context_copy);
+    }
+
+  private:
+    key_t key_;
+
+  public:
+    uint64_t output;
+  };
+
+  auto args = GetParam();
+  uint64_t kTableSize = std::get<0>(args);
+  bool readcache = std::get<1>(args);
+
+  size_t kTotalKeys = kTableSize * 12; // Ensure at least one overflow bucket
+  size_t kNumDeletes = (2 * kTotalKeys) / 3;
+  uint64_t kLogSize = 192_MiB;
+
+  ReadCacheConfig rc{ .mem_size = 256_MiB, .mutable_fraction = 0.5,
+                      .pre_allocate = false, .enabled = readcache };
+  store_t store{ kTableSize, kLogSize, "", 0.4, rc };
+  store.StartSession();
+
+  auto next_bucket = [&](const hash_bucket_t* current, auto& allocator) -> const hash_bucket_t* {
+    HashBucketOverflowEntry overflow = current->overflow_entry.load();
+    if(overflow.unused()) {
+      return nullptr;
+    }
+    return &allocator.Get(overflow.address());
+  };
+
+  auto count_active_entries = [&](uint64_t bucket_index) {
+    uint8_t version = store.hash_index_.resize_info.version;
+    auto& table = store.hash_index_.table_[version];
+    auto& allocator = store.hash_index_.overflow_buckets_allocator_[version];
+
+    size_t count = 0;
+    const hash_bucket_t* bucket = &table.bucket(bucket_index);
+    while(bucket != nullptr) {
+      for(uint32_t entry_idx = 0; entry_idx < hash_bucket_t::kNumEntries; ++entry_idx) {
+        hash_bucket_entry_t entry{ bucket->entries[entry_idx].load() };
+        if(!entry.unused()) {
+          ++count;
+        }
+      }
+      bucket = next_bucket(bucket, allocator);
+    }
+    return count;
+  };
+
+  auto bucket_has_overflow = [&](uint64_t bucket_index) {
+    uint8_t version = store.hash_index_.resize_info.version;
+    auto& table = store.hash_index_.table_[version];
+    const hash_bucket_t& bucket = table.bucket(bucket_index);
+    return !bucket.overflow_entry.load().unused();
+  };
+
+  std::vector<Key> keys;
+  keys.reserve(kTotalKeys);
+  for(size_t idx = 0; idx < kTotalKeys; ++idx) {
+    keys.emplace_back(Key{ idx });
+  }
+
+  const uint64_t base_value = 1000;
+  for(size_t idx = 0; idx < kTotalKeys; ++idx) {
+    UpsertContext context{ keys[idx], base_value + idx };
+    auto callback = [](IAsyncContext*, Status result) {
+      ASSERT_TRUE(false) << "Unexpected async callback";
+      (void)result;
+    };
+    Status result = store.Upsert(context, callback, 1);
+    ASSERT_EQ(Status::Ok, result);
+  }
+  //store.hash_index_.DumpDistribution();
+
+  std::vector<Key> deleted_indices;
+  for(size_t idx = 0; idx < kNumDeletes; ++idx) {
+    DeleteContext context{ keys[idx] };
+    auto callback = [](IAsyncContext*, Status result) {
+      ASSERT_TRUE(false) << "Unexpected async callback";
+      (void)result;
+    };
+    Status result = store.Delete(context, callback, 1);
+    ASSERT_EQ(Status::Ok, result);
+    deleted_indices.push_back(idx);
+  }
+  //store.hash_index_.DumpDistribution();
+
+  // Deleted keys should not be found; remaining keys should still be retrievable.
+  for(size_t idx = 0; idx < kTotalKeys; ++idx) {
+    ReadContext context{ keys[idx] };
+    auto callback = [](IAsyncContext*, Status) {
+      ASSERT_TRUE(false) << "Unexpected async callback";
+    };
+    Status result = store.Read(context, callback, 1);
+    if(std::find(deleted_indices.begin(), deleted_indices.end(), idx) != deleted_indices.end()) {
+      ASSERT_EQ(Status::NotFound, result);
+    } else {
+      ASSERT_EQ(Status::Ok, result);
+      ASSERT_EQ(base_value + idx, context.output);
+    }
+  }
+
+  std::vector<uint64_t> active_entries_per_bucket(kTableSize, 0);
+  for (uint32_t bucket_idx= 0; bucket_idx < kTableSize; ++bucket_idx) {
+    active_entries_per_bucket[bucket_idx] = count_active_entries(bucket_idx);
+
+    // After deletions, there should be holes and overflow buckets
+    ASSERT_TRUE(bucket_has_overflow(bucket_idx));
+  }
+
+  static std::atomic<bool> compact_done{ false };
+  ASSERT_TRUE(store.CompactIndex([]() {
+    compact_done.store(true, std::memory_order_release);
+  }));
+
+  while(!compact_done.load(std::memory_order_acquire)) {
+    store.Refresh();
+    std::this_thread::yield();
+  }
+  store.Refresh();
+  //store.hash_index_.DumpDistribution();
+
+  for (uint32_t bucket_idx = 0; bucket_idx < kTableSize; ++bucket_idx) {
+    size_t expected_active = active_entries_per_bucket[bucket_idx];
+    //fprintf(stderr, "After compaction, bucket %u has %zu active entries (expected %zu)\n",
+    //        bucket_idx, count_active_entries(bucket_idx), expected_active);
+    if (expected_active < 8) {
+      EXPECT_FALSE(bucket_has_overflow(bucket_idx));
+    }
+    EXPECT_EQ(expected_active, count_active_entries(bucket_idx));
+  }
+
+  // Remaining keys should still be retrievable.
+  for(size_t idx = 0; idx < kTotalKeys; ++idx) {
+    if(std::find(deleted_indices.begin(), deleted_indices.end(), idx) != deleted_indices.end()) {
+      continue;
+    }
+    ReadContext context{ keys[idx] };
+    auto callback = [](IAsyncContext*, Status) {
+      ASSERT_TRUE(false) << "Unexpected async callback";
+    };
+    Status result = store.Read(context, callback, 1);
+    ASSERT_EQ(Status::Ok, result);
+    EXPECT_EQ(base_value + idx, context.output);
   }
 
   store.StopSession();

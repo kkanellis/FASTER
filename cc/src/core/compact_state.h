@@ -17,6 +17,8 @@ typedef void(*CompactCompleteCallback)();
 /// State of the active compact-index call.
 class CompactState {
  public:
+  static constexpr uint64_t kMaxActiveThreads = 4;
+
   explicit CompactState()
     : callback{ nullptr }
     , old_version{ UINT8_MAX }
@@ -29,7 +31,7 @@ class CompactState {
   }
 
   void Initialize(CompactCompleteCallback callback_, uint8_t current_version,
-                  uint64_t num_chunks_, uint64_t max_active_threads_) {
+                  uint64_t num_chunks_, uint64_t max_active_threads_ = kMaxActiveThreads) {
     callback = callback_;
     old_version= current_version;
     assert(current_version == 0 || current_version == 1);
@@ -37,8 +39,8 @@ class CompactState {
     num_chunks = num_chunks_;
     num_pending_chunks = num_chunks_;
     next_chunk = 0;
-    num_active_threads = 0;
     max_active_threads = max_active_threads_;
+    num_active_threads = 0;
   }
 
   CompactCompleteCallback callback;
@@ -49,7 +51,6 @@ class CompactState {
   std::atomic<uint64_t> next_chunk;
   uint64_t max_active_threads;
   std::atomic<uint64_t> num_active_threads;
-
 };
 
 }

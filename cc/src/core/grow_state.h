@@ -38,7 +38,7 @@ template<class T>
 class GrowState : public GrowStateBase<T> {
  public:
   typedef T hlog_t;
-  static constexpr uint64_t kHashTableChunkSize = 16384;
+  static constexpr uint64_t kMaxActiveThreads = 4;
 
   GrowState(hlog_t* hlog_)
     : GrowStateBase<T>(hlog_)
@@ -46,11 +46,14 @@ class GrowState : public GrowStateBase<T> {
     , new_version{ UINT8_MAX }
     , num_chunks{ 0 }
     , num_pending_chunks{ 0 }
-    , next_chunk{ 0 } {
+    , next_chunk{ 0 }
+    , max_active_threads{ 0 }
+    , num_active_threads{ 0 } {
+      assert(hlog_ != nullptr);
   }
 
   void Initialize(GrowCompleteCallback callback_, uint8_t current_version,
-                  uint64_t num_chunks_) {
+                  uint64_t num_chunks_, uint64_t max_active_threads_ = kMaxActiveThreads) {
     GrowStateBase<T>::Initialize(callback_);
     assert(current_version == 0 || current_version == 1);
     old_version = current_version;
@@ -58,6 +61,8 @@ class GrowState : public GrowStateBase<T> {
     num_chunks = num_chunks_;
     num_pending_chunks = num_chunks_;
     next_chunk = 0;
+    max_active_threads = max_active_threads_;
+    num_active_threads = 0;
   }
 
   uint8_t old_version;
@@ -65,6 +70,8 @@ class GrowState : public GrowStateBase<T> {
   uint64_t num_chunks;
   std::atomic<uint64_t> num_pending_chunks;
   std::atomic<uint64_t> next_chunk;
+  uint64_t max_active_threads;
+  std::atomic<uint64_t> num_active_threads;
 };
 
 }

@@ -137,13 +137,15 @@ class MemHashIndex : public IHashIndex<D> {
   bool GarbageCollect(RC* read_cache);
 
   // Index grow related methods
-  void GrowSetup(GrowCompleteCallback callback);
+  void GrowSetup(GrowCompleteCallback callback,
+                uint64_t max_active_threads = grow_state_t::kMaxActiveThreads);
 
   template<class R>
   void Grow();
 
   // Index compact related methods
-  void CompactSetup(CompactCompleteCallback callback);
+  void CompactSetup(CompactCompleteCallback callback,
+                    uint64_t max_active_threads = compact_state_t::kMaxActiveThreads);
   void Compact();
 
   // Compact index by moving valid entries from deeper overflow buckets
@@ -702,7 +704,7 @@ inline bool MemHashIndex<D, HID>::GarbageCollect(RC* read_cache) {
 }
 
 template <class D, class HID>
-inline void MemHashIndex<D, HID>::GrowSetup(GrowCompleteCallback callback) {
+inline void MemHashIndex<D, HID>::GrowSetup(GrowCompleteCallback callback, uint64_t max_active_threads) {
   // Initialize index grow state
   uint8_t current_version = this->resize_info.version;
   assert(current_version == 0 || current_version == 1);
@@ -710,7 +712,7 @@ inline void MemHashIndex<D, HID>::GrowSetup(GrowCompleteCallback callback) {
 
   // Each thread will split one segement (chunk) of the hash table at a time.
   uint64_t num_chunks = table_[current_version].num_segments();
-  grow_state_->Initialize(callback, current_version, num_chunks);
+  grow_state_->Initialize(callback, current_version, num_chunks, max_active_threads);
 
   // Initialize (not allocate!) the next version of our hash table to be twice the size of the current version
   table_[next_version].Initialize(size() * 2, this->disk_.log().alignment(), false);
@@ -723,6 +725,13 @@ inline void MemHashIndex<D, HID>::Grow() {
   typedef R record_t;
   // FIXME: Not yet supported for ColdIndex -- AddHashEntry is the main reason..
   assert(HasOverflowBucket);
+
+  // Limit the number of active threads compacting the index (to avoid exceeding memory budget)
+  uint64_t active_threads = grow_state_->num_active_threads.load();
+  if (active_threads >= grow_state_->max_active_threads ||
+      !grow_state_->num_active_threads.compare_exchange_strong(active_threads, active_threads + 1)) {
+    return; // Too many threads already compacting
+  }
 
   // This thread won't exit until all hash table buckets have been split.
   Address head_address = grow_state_->hlog->head_address.load();
@@ -822,17 +831,20 @@ inline void MemHashIndex<D, HID>::Grow() {
       break;
     }
   }
+
+  // Mark this thread as no longer active
+  --grow_state_->num_active_threads;
 }
 
 template <class D, class HID>
-inline void MemHashIndex<D, HID>::CompactSetup(CompactCompleteCallback callback) {
+inline void MemHashIndex<D, HID>::CompactSetup(CompactCompleteCallback callback, uint64_t max_active_threads) {
   uint8_t current_version = this->resize_info.version;
   assert(current_version == 0 || current_version == 1);
   uint8_t next_version = 1 - current_version;
 
   uint64_t num_chunks = table_[current_version].num_segments();
   // Initialize compact state with current index metadata.
-  compact_state_->Initialize(callback, current_version, num_chunks, kMaxCompactionThreads);
+  compact_state_->Initialize(callback, current_version, num_chunks, max_active_threads);
 
   // Initialize (not allocate!) the next version of our hash table to be the same size of the current version
   table_[next_version].Initialize(size(), this->disk_.log().alignment(), false);
@@ -841,6 +853,13 @@ inline void MemHashIndex<D, HID>::CompactSetup(CompactCompleteCallback callback)
 
 template <class D, class HID>
 inline void MemHashIndex<D, HID>::Compact() {
+  // Limit the number of active threads compacting the index (to avoid exceeding memory budget)
+  uint64_t active_threads = compact_state_->num_active_threads.load();
+  if (active_threads >= compact_state_->max_active_threads ||
+      !compact_state_->num_active_threads.compare_exchange_strong(active_threads, active_threads + 1)) {
+    return; // Too many threads already compacting
+  }
+
   uint8_t old_version = compact_state_->old_version;
   uint8_t new_version = compact_state_->new_version;
 
@@ -886,6 +905,9 @@ inline void MemHashIndex<D, HID>::Compact() {
       break;
     }
   }
+
+  // Mark this thread as no longer active
+  --compact_state_->num_active_threads;
 }
 
 

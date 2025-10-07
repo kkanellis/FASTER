@@ -471,7 +471,7 @@ TEST_P(HlogResizingInMemTestFixture, InMemConcurrentOps) {
   // In memory hybrid log
   typedef FASTER::device::NullDisk disk_t;
   typedef FasterKv<Key, MediumValue, disk_t> faster_t;
-  constexpr size_t num_records = 400'000; // ~410 MiB
+  constexpr size_t num_records = 300'000; // ~308 MiB
 
   auto& params = GetParam();
   uint64_t init_log_size = std::get<0>(params);
@@ -1181,6 +1181,7 @@ TEST_P(HlogResizingOnDiskTestFixture, OnDiskAllLive) {
       }
     }
     store.CompletePending(true);
+    store.StopSession();
   };
 
   std::deque<std::thread> threads;

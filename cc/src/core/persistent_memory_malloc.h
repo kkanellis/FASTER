@@ -586,6 +586,17 @@ class PersistentMemoryMalloc {
     }
     resize_callback_context_ = callback_context;
     resize_callback_ = callback;
+
+    if (shrink_log) {
+      // Force resize by requesting new page
+      log_info("Forcing resizing...");
+      uint32_t old_page = tail_page_offset_.load().page();
+      while (!NewPage(old_page)) {
+        epoch_->ProtectAndDrain();
+        std::this_thread::yield();
+      }
+      log_info("Forced resizing!");
+    }
   }
 
   void Truncate(const GcState& gc_state);

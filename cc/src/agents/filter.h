@@ -15,6 +15,9 @@
 
 #include "../common/log.h"
 
+namespace FASTER {
+namespace agent {
+
 class BlockedBloomFilter {
  public:
   BlockedBloomFilter()
@@ -131,3 +134,6 @@ class BlockedBloomFilter {
   //std::vector<uint64_t> bv;
   std::vector<uint8_t> bv;
 };
+
+}
+} // namespace FASTER::agent

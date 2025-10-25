@@ -221,6 +221,9 @@ class FasterKv {
     // Agents monitor thread
     if (agents_monitor_.HasLaunched()) {
       log_debug("Waiting on agent monitor thread...");
+      hlog_resize_ctx_.cv.notify_all();
+      rc_resize_ctx_.cv.notify_all();
+
       agents_monitor_.Shutdown();
     }
   }
@@ -4729,17 +4732,17 @@ void FasterKv<K, V, D, H, OH>::MonitorSystem(BackgroundThread* ctx) {
   };
 
   log_debug("[agents-monitor] Started!");
-  thread_ctx.BlockUntilNextCheck(observation_period_secs);
 
   MemoryAllocation new_allocation;
   while (!thread_ctx.ShouldExit()) {
 
     while(thread_ctx.IsActive()) {
+      // wait until we gather enough statistics
+      thread_ctx.BlockUntilNextCheck(observation_period_secs);
+
       uint32_t tail_address_page = hlog.GetTailAddress().page();
       if (!memory_agent_->ShouldUpdateAllocation(tail_address_page, new_allocation)) {
-        // wait until next check
         log_rep("No memory allocation update required!");
-        thread_ctx.BlockUntilNextCheck(observation_period_secs);
         continue;
       }
 
@@ -4846,6 +4849,10 @@ void FasterKv<K, V, D, H, OH>::MonitorSystem(BackgroundThread* ctx) {
         // Update (current) memory allocation
         memory_allocation_.hlog_budget = next_hlog_budget;
         memory_allocation_.rc_budget = next_rc_budget;
+
+        if (thread_ctx.ShouldExit()) {
+          break;
+        }
       }
 
       // Ignore stats gathered during resizing (i.e., transient phase)
@@ -4855,6 +4862,7 @@ void FasterKv<K, V, D, H, OH>::MonitorSystem(BackgroundThread* ctx) {
     }
 
     thread_ctx.BlockUntilActivation(); // wait on mutex to avoid utilizing CPU core
+    log_info("[agents-monitor] Activated!");
   }
 
   log_debug("[agents-monitor] Exiting...");

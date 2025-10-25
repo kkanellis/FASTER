@@ -595,6 +595,8 @@ class PersistentMemoryMalloc {
         epoch_->ProtectAndDrain();
         std::this_thread::yield();
       }
+
+      epoch_->Unprotect();
       log_info("Forced resizing!");
     }
   }

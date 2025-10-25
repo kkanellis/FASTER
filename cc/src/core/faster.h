@@ -173,15 +173,13 @@ class FasterKv {
     }
 
     memory_allocation_ = MemoryAllocation{ .hlog_budget = hlog_mem_size, .rc_budget = rc_config.mem_size };
-    if (agents_config.enabled) {
-      // TODO: update when hash index size is accounted for
-      uint64_t total_budget = memory_allocation_.hlog_budget + memory_allocation_.rc_budget;
-      memory_agent_ = std::make_unique<MemoryAgent>(epoch_, memory_allocation_, total_budget);
-    }
+    // TODO: update when hash index size is accounted for
+    uint64_t total_budget = memory_allocation_.hlog_budget + memory_allocation_.rc_budget;
+    memory_agent_ = std::make_unique<MemoryAgent>(epoch_, memory_allocation_, total_budget);
 
     log_debug("Read cache is %s", rc_config.enabled ? "ENABLED" : "DISABLED");
     if (rc_config.enabled) {
-      read_cache_ = std::make_unique<read_cache_t>(epoch_, hash_index_, hlog, rc_config, memory_agent_.get());
+      read_cache_ = std::make_unique<read_cache_t>(epoch_, hash_index_, hlog, rc_config, agents_monitor_, memory_agent_.get());
     } else {
       log_debug("Disabling MemoryAgent (read-cache is DISABLED)");
     }
@@ -192,14 +190,11 @@ class FasterKv {
       compaction_thread_ = std::move(std::thread(&FasterKv::AutoCompactHlog, this));
     }
 
-    if (memory_agent_.get() != nullptr) {
-      log_debug("Agents thread [check_interval: %lus]", agents_config.observation_period_secs);
-      agents_monitor_.Launch([this](BackgroundThread* ctx) {
-        MonitorSystem(ctx);
-      });
-    } else {
-      log_info("Skipping AGENT MONITOR thread -- no agents enabled.");
-    }
+    log_info("Agents thread %s [check_interval: %lus]",
+             agents_monitor_.IsActive() ? "ENABLED" : "DISABLED", agents_config.observation_period_secs);
+    agents_monitor_.Launch([this](BackgroundThread* ctx) {
+      MonitorSystem(ctx);
+    }, agents_config_.enabled);
 
     #ifdef STATISTICS
     InitializeStats();
@@ -452,6 +447,21 @@ class FasterKv {
     assert(refresh_callback_store_ == nullptr);
     refresh_callback_ = refresh_callback;
     refresh_callback_store_ = faster;
+  }
+
+  void EnableMonitoring() {
+    if (agents_monitor_.IsActive()) {
+      log_warn("Agents monitoring is already active.");
+      return;
+    }
+    agents_monitor_.Resume();
+  }
+  void DisableMonitoring() {
+    if (!agents_monitor_.IsActive()) {
+      log_warn("Agents monitoring is already inactive.");
+      return;
+    }
+    agents_monitor_.Pause();
   }
 
  private:
@@ -1373,6 +1383,10 @@ inline OperationStatus FasterKv<K, V, D, H, OH>::InternalRead(C& pending_context
     }
   }
 
+  if (agents_monitor_.IsActive()) {
+    memory_agent_->ReportReadHlogOp(address.page(), hlog.GetTailAddress().page());
+  }
+
   if (pending_context.min_search_offset != Address::kInvalidAddress &&
       pending_context.min_search_offset > address) {
     // Found an record before the designated start of search range
@@ -1477,6 +1491,10 @@ inline OperationStatus FasterKv<K, V, D, H, OH>::InternalUpsert(C& pending_conte
     if(!pending_context.is_key_equal(record->key())) {
       address = TraceBackForKeyMatchCtxt(pending_context, record->header.previous_address(), head_address);
     }
+  }
+
+  if (agents_monitor_.IsActive()) {
+    memory_agent_->ReportUpsertHlogOp(address.page(), hlog.GetTailAddress().page());
   }
 
   CheckpointLockGuard<key_hash_t> lock_guard{ checkpoint_locks_, pending_context.get_key_hash() };

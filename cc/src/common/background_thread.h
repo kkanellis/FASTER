@@ -30,7 +30,7 @@ class BackgroundThread {
     launched = true;
   }
 
-  bool HasLaunched() {
+  bool HasLaunched() const {
     return launched;
   }
 
@@ -69,11 +69,11 @@ class BackgroundThread {
   }
 
   // The following methods should be called by this class's thread itself.
-  bool IsActive() {
+  bool IsActive() const {
     return active.load();
   }
 
-  bool ShouldExit() {
+  bool ShouldExit() const {
     return exit.load();
   }
 

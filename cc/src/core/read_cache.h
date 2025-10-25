@@ -49,11 +49,12 @@ class ReadCache {
   constexpr static bool CopyToTail = true;
 
   ReadCache(LightEpoch& epoch, hash_index_t& hash_index, faster_hlog_t& faster_hlog,
-            ReadCacheConfig& config, MemoryAgent* memory_agent)
+            ReadCacheConfig& config, MonitorThread& agents_monitor, MemoryAgent* memory_agent)
     : epoch_{ epoch }
     , hash_index_{ &hash_index }
     , disk_{ "", epoch, "" }
     , faster_hlog_{ &faster_hlog }
+    , agents_monitor_{ agents_monitor }
     , memory_agent_{ memory_agent }
     , read_cache_{ true, config.mem_size, epoch, disk_, disk_.log(),
                    config.mutable_fraction, config.pre_allocate, DoEvictCallback}
@@ -116,6 +117,7 @@ class ReadCache {
   disk_t disk_;
   faster_hlog_t* faster_hlog_;
 
+  MonitorThread& agents_monitor_;
   MemoryAgent* memory_agent_;
 
  public:
@@ -219,14 +221,8 @@ inline Status ReadCache<K, V, D, H>::Read(C& pending_context, Address& address) 
   }
   #endif
 
-  uint32_t tail_address_page = read_cache_.GetTailAddress().page();
-  int32_t address_page = (address.in_readcache()) ? address.readcache_address().page() : -1;
-  uint64_t key_hash = pending_context.get_key_hash().control_;
-
-  if (memory_agent_ != nullptr) {
-    // TODO: how to decide on when do we say this was a hot/cold read?
-    memory_agent_->ReportReadCacheOp(address_page, tail_address_page, key_hash, false);
-  }
+  const uint32_t tail_address_page = read_cache_.GetTailAddress().page();
+  const uint64_t key_hash = pending_context.get_key_hash().control_;
 
   if (address.in_readcache()) {
     Address rc_address = address.readcache_address();
@@ -246,6 +242,12 @@ inline Status ReadCache<K, V, D, H>::Read(C& pending_context, Address& address) 
         ++read_success_count_;
       }
       #endif
+
+      if (agents_monitor_.IsActive()) {
+        // Report read-cache hit
+        memory_agent_->ReportReadCacheOp(rc_address.page(), tail_address_page, key_hash,
+                                         ReadCacheRecordInfo{ record->header }.in_cold_hlog);
+      }
 
       if (CopyToTail && rc_address < read_cache_.read_only_address.load()) {
         #ifdef STATISTICS
@@ -274,6 +276,13 @@ inline Status ReadCache<K, V, D, H>::Read(C& pending_context, Address& address) 
     address = rc_record_info.previous_address();
     assert(!address.in_readcache());
   }
+
+  if (agents_monitor_.IsActive()) {
+    // Report read-cache miss
+    // TODO: what to use for hot/cold hlog flag?
+    memory_agent_->ReportReadCacheOp(-1, tail_address_page, key_hash, false);
+  }
+
   // not handled by read cache
   return Status::NotFound;
 }

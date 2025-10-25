@@ -391,6 +391,14 @@ class ConcurrentLogPage {
     record_addr = Address{ page_address_.page(), offset };
     return reinterpret_cast<record_t*>(&page_.get()[offset]);
   }
+  Address GetCurrentRecordAddress() {
+    uint32_t idx = current_offset_.load();
+    if (idx >= record_offsets_.size()) {
+      idx = record_offsets_.size() - 1; // Reached last record
+    }
+    uint32_t offset = record_offsets_[idx];
+    return Address{ page_address_.page(), offset };
+  }
 
   inline uint32_t id() const {
     return page_address_.page();
@@ -433,7 +441,6 @@ class ConcurrentLogPage {
     }
     page_address_ = start_address;
     current_offset_.store(0);
-
   }
 
   inline uint8_t* buffer() const {

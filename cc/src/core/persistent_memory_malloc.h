@@ -460,7 +460,7 @@ class PersistentMemoryMalloc {
   /// full, returns Address::kInvalidAddress and sets closed_page to the current page index. The
   /// caller should Refresh() the epoch and call NewPage() until successful, before trying to
   /// Allocate() again.
-  inline Address Allocate(uint32_t num_slots, uint32_t& closed_page);
+  inline Address Allocate(uint32_t num_slots, uint32_t& closed_page, bool force_close = false);
 
   /// Tries to move the allocator to a new page; used when the current page is full. Returns "true"
   /// if the page advanced (so the caller can try to allocate, again).
@@ -933,11 +933,11 @@ inline void PersistentMemoryMalloc<D>::PollResizeStatus() {
 }
 
 template <class D>
-inline Address PersistentMemoryMalloc<D>::Allocate(uint32_t num_slots, uint32_t& closed_page) {
+inline Address PersistentMemoryMalloc<D>::Allocate(uint32_t num_slots, uint32_t& closed_page, bool force_close) {
   closed_page = UINT32_MAX;
   PageOffset page_offset = tail_page_offset_.Reserve(num_slots);
 
-  if(page_offset.offset() + num_slots > kPageSize) {
+  if(force_close || (page_offset.offset() + num_slots > kPageSize)) {
     // The current page is full. The caller should Refresh() the epoch and wait until
     // NewPage() is successful before trying to Allocate() again.
     closed_page = page_offset.page();

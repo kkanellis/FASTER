@@ -356,7 +356,7 @@ class FasterKv {
   Address TraceBackForOtherChainStart(uint64_t old_size,  uint64_t new_size, Address from_address,
                                       Address min_address, uint8_t side);
 
-  inline Address BlockAllocate(uint32_t record_size);
+  inline Address BlockAllocate(uint32_t record_size, bool force_close_page = false);
 
   static void DoRefreshCallback(void* faster);
 
@@ -2213,9 +2213,9 @@ inline Status FasterKv<K, V, D, H, OH>::IssueAsyncIoRequest(ExecutionContext& ct
 }
 
 template <class K, class V, class D, class H, class OH>
-inline Address FasterKv<K, V, D, H, OH>::BlockAllocate(uint32_t record_size) {
+inline Address FasterKv<K, V, D, H, OH>::BlockAllocate(uint32_t record_size, bool force_close_page) {
   uint32_t page;
-  Address retval = hlog.Allocate(record_size, page);
+  Address retval = hlog.Allocate(record_size, page, force_close_page);
   while(retval < hlog.read_only_address.load()) {
     Refresh();
     if (other_store_ && other_store_->epoch_.IsProtected()) other_store_->Refresh();

@@ -92,14 +92,14 @@ class MemoryAgent {
     current_allocation.Print();
 
     // Compute expected hit-rate for hlog-reads based on hlog page insertion rate
-    std::vector<uint64_t> hlog_read_cdf = histograms_[kHlogReadComponent].ComputeCDF();
-    u_int64_t hlog_expected_new_inserted_pages = hlog_tail_address_page - prev_tail_address_page_;
+    auto& hlog_read_cdf = histograms_[kHlogReadComponent].ComputeCDF();
+    uint64_t hlog_expected_new_inserted_pages = hlog_tail_address_page - prev_tail_address_page_;
     prev_tail_address_page_ = hlog_tail_address_page; // update prev_tail_address_page_ for next iteration
     histograms_[kHlogReadComponent].PrintCDF("HLOG Read CDF");
 
     // Compute expected hit-rate for hlog-writes and read-cache
-    std::vector<uint64_t> hlog_write_cdf = histograms_[kHlogWriteComponent].ComputeCDF();
-    std::vector<uint64_t> read_cache_cdf = histograms_[kReadCacheComponent].ComputeCDF();
+    auto& hlog_write_cdf = histograms_[kHlogWriteComponent].ComputeCDF();
+    auto& read_cache_cdf = histograms_[kReadCacheComponent].ComputeCDF();
     histograms_[kHlogWriteComponent].PrintCDF("HLOG Write CDF");
     histograms_[kReadCacheComponent].PrintCDF("Read Cache CDF");
 

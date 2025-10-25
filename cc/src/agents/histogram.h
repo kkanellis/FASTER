@@ -20,9 +20,9 @@ class Histogram {
     , version_{ 0 }
   {
     for (uint8_t i = 0; i < 2; i++) {
-      histogram_[i].resize(num_pages_);
+      histogram_[i] = std::make_unique<std::atomic<uint64_t>[]>(num_pages_);
     }
-    cdf_.resize(num_pages_);
+    cdf_ = std::make_unique<uint64_t[]>(num_pages_);
     BumpEpoch();
   }
 
@@ -31,10 +31,10 @@ class Histogram {
     uint8_t version = version_.load();
 
     if (page_dist >= num_pages_) {
-      ++histogram_[version][num_pages_ - 1];
+      histogram_[version][num_pages_ - 1].fetch_add(1, std::memory_order_release);
       log_warn("Histogram::Add(): page_dist (%lu) >= num_pages_ (%lu)", page_dist, num_pages_);
     } else {
-      ++histogram_[version][page_dist];
+      histogram_[version][page_dist].fetch_add(1, std::memory_order_release);
     }
   }
 
@@ -43,16 +43,21 @@ class Histogram {
     for (uint64_t i = 0; i < num_pages_; i++) {
       histogram_[next_version][i] = 0;
     }
-    version_ = 1 - version_.load();
+    version_.store(1 - version_.load());
   }
 
-  std::vector<uint64_t>& ComputeCDF() {
+  auto& ComputeCDF() {
     uint8_t old_version = 1 - version_.load();
-    cdf_[0] = histogram_[old_version][0];
+    cdf_[0] = histogram_[old_version][0].load(std::memory_order_acquire);
     for (uint64_t i = 1; i < num_pages_; i++) {
-      cdf_[i] = cdf_[i - 1] + histogram_[old_version][i];
+      cdf_[i] = cdf_[i - 1] + histogram_[old_version][i].load(std::memory_order_acquire);
     }
-
+    /*
+    cdf_[num_pages_ - 1] = histogram_[old_version][num_pages_ - 1];
+    for (int64_t i = num_pages_ - 2; i >= 0; i--) {
+      cdf_[i] = cdf_[i + 1] + histogram_[old_version][i];
+    }
+    */
     return cdf_;
   }
 
@@ -70,8 +75,8 @@ class Histogram {
   const uint64_t num_pages_;
 
   std::atomic<uint8_t> version_;
-  std::vector<uint64_t> histogram_[2];
-  std::vector<uint64_t> cdf_;
+  std::unique_ptr<std::atomic<uint64_t>[]> histogram_[2];
+  std::unique_ptr<uint64_t[]> cdf_;
 };
 
 }
